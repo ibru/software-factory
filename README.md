@@ -4,9 +4,9 @@
 It takes a task of any size, from two vague lines to a detailed spec, through a right-sized plan, independent
 reviews by different models, and small reviewed commits, across as many agent sessions as it needs.
 
-[![Watch the 3-minute overview of the Software Factory](media/software-factory-promo-poster.png)](media/software-factory-promo.mp4)
+https://github.com/user-attachments/assets/ce6e82f1-5305-44cb-88eb-42bbde65782e
 
-▶ **[Watch the 3-minute overview](media/software-factory-promo.mp4)** (MP4, 3:26, with narration) ·
+**[Download the overview](media/software-factory-promo.mp4?raw=true)** (MP4, 3:26, with narration) ·
 📊 **[See the dashboard](media/dashboard-preview.md)**: plan quality, gate results, rework and token cost per task
 
 > ⚠️ **Alpha.** The full workflow is here: slash commands, reviewer agents, the protocol CLI, hooks,
