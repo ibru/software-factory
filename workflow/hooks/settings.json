@@ -1,0 +1,29 @@
+{
+  "cleanupPeriodDays": 365,
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "command": "$HOME/.claude/factory/hooks/factory_hook.sh prompt" } ] }
+    ],
+    "SessionStart": [
+      { "matcher": "startup|resume|clear|compact",
+        "hooks": [ { "type": "command", "command": "$HOME/.claude/factory/hooks/factory_hook.sh session-start" } ] }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "$HOME/.claude/factory/hooks/factory_hook.sh stop" } ] }
+    ],
+    "SessionEnd": [
+      { "hooks": [ { "type": "command", "command": "$HOME/.claude/factory/hooks/factory_hook.sh log session_end" } ] }
+    ],
+    "PreCompact": [
+      { "hooks": [ { "type": "command", "command": "$HOME/.claude/factory/hooks/factory_hook.sh log compact" } ] }
+    ],
+    "PostToolUse": [
+      { "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [ { "type": "command", "command": "$HOME/.claude/factory/hooks/factory_hook.sh log agent_edit" } ] }
+    ],
+    "PreToolUse": [
+      { "matcher": "Read|Edit|Write|MultiEdit|Bash|Grep|Glob",
+        "hooks": [ { "type": "command", "command": "$HOME/.claude/factory/hooks/guard.sh" } ] }
+    ]
+  }
+}

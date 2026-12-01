@@ -1,0 +1,2204 @@
+#!/usr/bin/env python3
+"""factory — the deterministic part of the software factory (prototype).
+
+The agent calls it from the slash commands; people never have to. Human gates
+(/factory-approve, /factory-adjust, /factory-answer) are typed in the chat and
+recorded by the UserPromptSubmit hook (`factory hook prompt`), which the agent
+cannot impersonate. Python 3 standard library + git only.
+
+Files it owns, per task (tmp/<TASK_ID>/): state.json, events.jsonl (append-only,
+hash-chained), results/*.json, brief.md, progress.md. See ../data-contract.md.
+"""
+import argparse
+import contextlib
+import difflib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+VERSION = "0.1.0"
+SIZES = {"S": {"plan_rounds": 1, "code_rounds": 1},
+         "M": {"plan_rounds": 2, "code_rounds": 2},
+         "L": {"plan_rounds": 2, "code_rounds": 2}}
+DETAILS = ("detailed", "partial", "vague")
+MAX_QUESTION_ROUNDS = 3
+BLOCK_REASONS = ("business-rule", "rule", "security", "ambiguity", "plan-deviation", "gate-unfixable")
+ACTIVE = ("building", "review_r1", "fixing", "review_r2", "gates")
+STOP_REASONS = ("done", "blocked", "milestone", "max_phases", "error")
+MATERIAL_KINDS = ("issue", "prd", "sdd", "spec", "design", "screenshot", "notes", "other")
+MATERIAL_DETAIL = ("detailed", "partial", "insufficient")
+PLANNING = ("intake", "clarifying", "drafting", "in_review")
+RESERVED_IDS = {"retro"}           # tmp/retro/ holds /factory-retro reports
+MAX_GATE_REDS = 3
+DEFAULT_GATES = [
+    ("tests", {"cmd": "make test"}),
+    ("lint", {"cmd": "make lint"}),
+    ("secrets", {"cmd": "gitleaks detect --no-banner --redact", "mandatory": True, "never_skip": True}),
+    ("sast", {"cmd": "semgrep scan --config p/default --error --metrics=off", "mandatory": True}),
+    ("deps", {"cmd": "osv-scanner scan --recursive .", "mandatory": True}),
+]
+TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+VERDICT_RANK = {"green": 0, "yellow": 1, "red": 2}
+ICON = {"green": "🟢 START NOW", "yellow": "🟡 CHECK FIRST", "red": "🔴 NOT READY"}
+
+
+class FactoryError(Exception):
+    def __init__(self, msg, code=1):
+        super().__init__(msg)
+        self.code = code
+
+
+EXIT_EXISTS = 3
+
+
+def id_problem(tid):
+    """Why a task id is not acceptable, or None. Ids are given by the user or derived by the agent;
+    the CLI only validates them."""
+    if not tid:
+        return "it is empty"
+    if "/" in tid or "\\" in tid:
+        return "it contains a slash"
+    if tid.startswith("."):
+        return "it starts with '.'"
+    bad = sorted({c for c in tid if not (c.isascii() and (c.isalnum() or c in "._-"))})
+    if bad:
+        return f"it contains {' '.join(repr(c) for c in bad)} (allowed: letters, digits, . _ -)"
+    if len(tid) > 64:
+        return f"it is {len(tid)} characters long (max 64)"
+    if tid.lower() in RESERVED_IDS or tid.endswith(".moved"):
+        return f"'{tid}' is reserved"
+    return None
+
+
+# ───────────────────────── context ─────────────────────────
+
+class Ctx:
+    """Where we are: repo root, its tmp/, and the global ~/.factory."""
+
+    def __init__(self, cwd=None):
+        cwd = Path(cwd or os.getcwd()).resolve()
+        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True)
+        self.root = Path(r.stdout.strip()) if r.returncode == 0 else cwd
+        self.tmp = self.root / "tmp"
+        self.home = Path(os.environ.get("FACTORY_HOME", Path.home() / ".factory"))
+        self.actor = None          # set by hooks: "hook" or "human"
+        self.via = None            # "hook" | "tty"
+        self.prompt_sha = None
+        self.claude_session = os.environ.get("FACTORY_CLAUDE_SESSION") or None
+
+
+CTX = Ctx()
+
+
+def actor():
+    if CTX.actor:
+        return CTX.actor
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        return "human"
+    return "agent"
+
+
+def human_only(what, tid=""):
+    if actor() != "human":
+        raise FactoryError(
+            f"'{what}' is a human step. The user types /factory-{what} {tid} in the chat "
+            f"(recorded by the hook) or runs it in their own terminal; the agent can't.")
+    if CTX.via is None:
+        CTX.via = "tty"
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def sha_bytes(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def sha_file(p):
+    return sha_bytes(Path(p).read_bytes())
+
+
+def canon(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def git(*args, check=True, cwd=None):
+    r = subprocess.run(["git", *args], cwd=cwd or CTX.root, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise FactoryError(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def head_sha():
+    return git("rev-parse", "HEAD", check=False) or None
+
+
+def load_cfg():
+    f = CTX.root / ".factory" / "config.json"
+    return json.loads(f.read_text()) if f.exists() else {}
+
+
+def jread(p):
+    return json.loads(Path(p).read_text())
+
+
+def jwrite(p, obj):
+    p = Path(p)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(p)
+
+
+# ───────────────────────── task ─────────────────────────
+
+class Task:
+    def __init__(self, tid):
+        why = id_problem(tid)
+        if why:
+            raise FactoryError(f"task id '{tid}' refused: {why}. Examples: TASK-42, PROJ-123, gh-412, loss-limit")
+        self.id = tid
+        self.dir = CTX.tmp / tid
+        self.state_path = self.dir / "state.json"
+        self.s = None
+        self._lock_fd = None
+        self._lock_depth = 0
+
+    def exists(self):
+        return self.state_path.exists()
+
+    def need(self):
+        if not self.exists():
+            moved = CTX.tmp / f"{self.id}.moved"
+            if moved.exists():
+                raise FactoryError(f"task {self.id} is no longer here: {moved.read_text().strip()}")
+            raise FactoryError(f"no task {self.id} in {CTX.tmp} "
+                               "(start with /factory-plan, 'factory import' or 'factory adopt')")
+        return self
+
+    @contextlib.contextmanager
+    def locked(self):
+        if self._lock_depth == 0:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            self._lock_fd = open(self.dir / ".lock", "w")
+            fcntl.flock(self._lock_fd, fcntl.LOCK_EX)
+        self._lock_depth += 1
+        try:
+            if self.exists():
+                self.s = jread(self.state_path)
+            yield self
+        finally:
+            self._lock_depth -= 1
+            if self._lock_depth == 0:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+                self._lock_fd.close()
+
+    def load(self):
+        self.need()
+        self.s = jread(self.state_path)
+        return self.s
+
+    def save(self):
+        self.s["updated"] = now()
+        jwrite(self.state_path, self.s)
+        render_progress(self)
+
+    def emit(self, typ, data=None):
+        """Append one hash-chained event. Call with the lock held."""
+        f = self.dir / "events.jsonl"
+        lines = f.read_text().splitlines() if f.exists() else []
+        prev = json.loads(lines[-1])["hash"] if lines else "GENESIS"
+        cur = (self.s or {}).get("current") or {}
+        ev = {"seq": len(lines) + 1, "ts": now(), "type": typ, "task_id": self.id,
+              "phase": cur.get("phase"), "session": cur.get("session"),
+              "actor": {"type": actor(), "claude_session": CTX.claude_session,
+                        **({"via": CTX.via} if CTX.via else {})},
+              "data": data or {}, "prev_hash": prev}
+        ev["hash"] = sha_bytes(canon(ev).encode())
+        with open(f, "a") as fh:
+            fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
+        if self.s is not None:
+            self.s["last_event_hash"] = ev["hash"]
+        return ev
+
+    def events(self):
+        f = self.dir / "events.jsonl"
+        return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+    # convenience
+    def want(self, *states):
+        if self.s["state"] not in states:
+            na = next_action(self.s)
+            raise FactoryError(f"{self.id} is '{self.s['state']}'; this needs {' or '.join(states)}. "
+                               f"Next: {na['command']} ({na['by']})")
+
+    def phase(self, pid=None):
+        pid = pid or self.s["current"].get("phase")
+        for p in self.s["phases"]:
+            if p["id"] == pid:
+                return p
+        raise FactoryError(f"{self.id} has no phase {pid}" if pid else f"{self.id} has no current phase")
+
+    def session_dir(self):
+        ss = self.s["current"].get("session")
+        if not ss:
+            raise FactoryError("no current session; run 'factory resume' or 'factory start-phase'")
+        d = self.dir / ss
+        (d / "evidence").mkdir(parents=True, exist_ok=True)
+        return d
+
+    def rounds(self, kind):
+        return SIZES.get(self.s.get("size") or "M")[kind]
+
+
+def index_put(t):
+    CTX.home.mkdir(parents=True, exist_ok=True)
+    s = t.s
+    line = {"repo": str(CTX.root), "path": str(t.dir), "task_id": t.id, "title": s.get("title"),
+            "state": s.get("state"), "verdict": s.get("verdict"), "size": s.get("size"),
+            "origin": s.get("origin"), "updated": now()}
+    with open(CTX.home / "index.jsonl", "a") as fh:
+        fh.write(json.dumps(line, ensure_ascii=False) + "\n")
+
+
+def all_tasks():
+    if not CTX.tmp.exists():
+        return []
+    out = []
+    for d in sorted(CTX.tmp.iterdir()):
+        if (d / "state.json").exists():
+            t = Task(d.name)
+            t.load()
+            out.append(t)
+    return out
+
+
+# ───────────────────────── plan parsing ─────────────────────────
+
+def parse_phases(text):
+    """Phases from the plan's table rows: `| [M1 |] P01 | title | depends on | …`.
+    A plan with no table (size S) is one phase, P01."""
+    found = {}
+    in_code = False
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or not line.lstrip().startswith("|"):
+            continue
+        cells = [c.strip().strip("`*").strip() for c in line.strip().strip("|").split("|")]
+        for i, c in enumerate(cells):
+            if re.fullmatch(r"P\d{2}", c):
+                ms = cells[i - 1] if i > 0 and re.fullmatch(r"M\d+", cells[i - 1]) else None
+                title = cells[i + 1] if i + 1 < len(cells) else ""
+                deps = re.findall(r"P\d{2}", cells[i + 2]) if i + 2 < len(cells) else []
+                found.setdefault(c, {"id": c, "title": title, "milestone": ms,
+                                     "depends_on": [d for d in deps if d != c]})
+                break
+    if not found:
+        found["P01"] = {"id": "P01", "title": "All steps", "milestone": None, "depends_on": []}
+    phases = []
+    for pid in sorted(found):
+        p = found[pid]
+        p.update({"state": "pending", "sessions": [], "base_sha": None, "gate_reds": 0, "blocked_from": None})
+        phases.append(p)
+    return phases
+
+
+def size_for(n):
+    return "S" if n == 1 else ("M" if n <= 6 else "L")
+
+
+# ───────────────────────── next action / rendering ─────────────────────────
+
+def next_startable(s):
+    """(phase, reason) for the next pending phase: reason None = can start, else deps|milestone."""
+    done = {p["id"] for p in s["phases"] if p["state"] == "done"}
+    ms_first = next((p["milestone"] for p in s["phases"] if p.get("milestone")), None)
+    for p in s["phases"]:
+        if p["state"] != "pending":
+            continue
+        if any(d not in done for d in p["depends_on"]):
+            return p, "deps"
+        ms = p.get("milestone")
+        pause = load_cfg().get("milestone_pause", True)
+        if ms and pause and ms != ms_first and ms not in s.get("milestones_ok", []) \
+                and "*" not in s.get("milestones_ok", []):
+            return p, "milestone"
+        return p, None
+    return None, None
+
+
+def next_action(s):
+    t, st = s["task_id"], s["state"]
+    if st == "intake":
+        return {"by": "agent", "command": f"/factory-plan … {t}", "why": "intake in progress"}
+    if st == "clarifying":
+        return {"by": "human", "command": "answer the agent's questions in the chat", "why": "plan needs your input"}
+    if st in ("drafting", "in_review"):
+        return {"by": "agent", "command": f"/factory-plan … {t}", "why": f"plan is {st}"}
+    if st == "awaiting_approval":
+        if s.get("verdict") == "red":
+            return {"by": "human", "command": "answer the blocking questions in the brief (tell the agent)",
+                    "why": "verdict 🔴 can't be approved"}
+        return {"by": "human", "command": f"/factory-approve {t}", "why": f"or /factory-adjust {t} <what to change>"}
+    if st == "approved":
+        return {"by": "agent", "command": f"/factory-run {t}", "why": "plan approved"}
+    if st == "implementing":
+        for p in s["phases"]:
+            if p["state"] == "blocked":
+                q = next((b["question"] for b in s["blockers"] if b["phase"] == p["id"] and not b.get("answer")), "")
+                return {"by": "human", "command": f"/factory-answer {t} {p['id']} <your answer>", "why": q}
+        if not any(p["state"] in ACTIVE for p in s["phases"]):
+            p, why = next_startable(s)
+            if p is not None and why == "milestone":
+                return {"by": "human", "command": f"/factory-approve {t} {p['milestone']}",
+                        "why": f"milestone check: try the app, then let {p['milestone']} start"}
+            if p is None and all(x["state"] == "done" for x in s["phases"]):
+                return {"by": "agent", "command": f"/factory-run {t}", "why": "write summary.md, then factory finish"}
+        return {"by": "agent", "command": f"/factory-run {t}", "why": "implementation in progress"}
+    if st == "done":
+        if s.get("prs"):
+            return {"by": "human", "command": "review the PR(s)", "why": ", ".join(p["url"] for p in s["prs"])}
+        return {"by": "human", "command": f"/factory-pr {t}", "why": "optional; or push the commits yourself"}
+    return {"by": "?", "command": "factory status", "why": st}
+
+
+MARK = {"done": "✔", "blocked": "⏸", "pending": "○"}
+
+
+def board_lines(s):
+    out = []
+    for p in s["phases"]:
+        ms = f" [{p['milestone']}]" if p.get("milestone") else ""
+        sess = ",".join(p["sessions"]) or "-"
+        out.append(f"{p['id']}{ms} {MARK.get(p['state'], '▸')} {p['state']:<9} · {p['title']} · sessions {sess}")
+    return out
+
+
+def status_text(s):
+    v = ICON.get(s.get("verdict") or "", "—")
+    lines = [f"{s['task_id']} — {s['title']} · {s['state']} · size {s.get('size') or '?'} · "
+             f"verdict {v} · origin {s.get('origin')}"]
+    lines += ["  " + x for x in board_lines(s)]
+    cur = s["current"]
+    if cur.get("checkpoint"):
+        lines.append(f"Last checkpoint ({cur.get('checkpoint_session')}, {cur.get('checkpoint_at')}): {cur['checkpoint']}")
+    for b in s["blockers"]:
+        if not b.get("answer"):
+            lines.append(f"Blocked {b['phase']} ({b['reason']}): {b['question']}")
+    na = next_action(s)
+    lines.append(f"Next ({na['by']}): {na['command']}" + (f" — {na['why']}" if na.get("why") else ""))
+    return "\n".join(lines)
+
+
+def render_progress(t):
+    s = t.s
+    text = "# Progress — generated by `factory`; do not edit\n\n```\n" + status_text(s) + "\n```\n"
+    (t.dir / "progress.md").write_text(text)
+
+
+def _items(xs, fmt, empty="none"):
+    xs = xs or []
+    return [fmt(x) for x in xs] or [empty]
+
+
+def render_brief(env, s):
+    d = env["data"]
+    rows = [
+        ("Why", [d.get("verdict_reason") or "-"]),
+        ("What you'll get", [d.get("what_you_get", "-")]),
+        ("Size", [f"{d.get('size')} · {d.get('estimate', {}).get('phases', len(s['phases']))} phases · "
+                  f"intake: {d.get('detail')}"]),
+        ("Confidence", [" · ".join(f"{k} {v}" for k, v in (d.get("confidence") or {}).items()) or "-"]),
+        ("You must look at", _items(d.get("must_look_at"),
+                                    lambda x: f"{x.get('ref', '')} {x.get('why', '')} ({x.get('section', '-')})",
+                                    "nothing in particular")),
+        ("Assumptions", _items(d.get("assumptions"), lambda x: f"{x.get('id', '')} {x.get('text', '')}"
+                               + (" [changes behaviour]" if x.get("changes_behaviour") else ""))),
+        ("Materials", _items(d.get("materials"), lambda x: f"{x['id']} {x.get('kind')} · {x.get('detail')} · "
+                             + ("used" if x.get("used_in") else "not used")
+                             + (f" · conflicts: {'; '.join(x['conflicts'])}" if x.get("conflicts") else "")
+                             + (f" · departs: {x['deviation']}" if x.get("deviation") else ""))),
+        ("Not used", _items([x for x in d.get("input_points") or [] if x.get("status") == "not_used"],
+                            lambda x: f"{x.get('id')} \"{x.get('text')}\": {x.get('why', '')}")),
+        ("Open questions", _items(d.get("open_questions"), lambda x: f"{x.get('id', '')} "
+                                  f"{'(blocking) ' if x.get('blocking') else ''}{x.get('text', '')}")),
+        ("Security & data", _items(d.get("security"), lambda x: f"{x.get('area', '')}: {x.get('note', '')}"
+                                   f" [{x.get('severity', 'info')}]")),
+    ]
+    r = d.get("rules") or {}
+    dev = ", ".join(f"{x.get('rule')} ({x.get('why', '')})" for x in r.get("deviations_proposed") or []) or "none"
+    rows.append(("Rules", [f"follows {', '.join(r.get('apply') or []) or '-'} · conflicts "
+                           f"{', '.join(r.get('conflicts') or []) or 'none'} · deviations proposed {dev}"]))
+    rv = d.get("reviews") or {}
+    who = f" ({', '.join(rv['reviewers'])}{'; Codex unavailable' if rv.get('codex_unavailable') else ''})" \
+        if rv.get("reviewers") else ""
+    rows.append(("Reviews", [f"{rv.get('rounds', 0)} rounds{who} · {rv.get('findings', 0)} findings: "
+                             f"{rv.get('accepted', 0)} accepted, {rv.get('scoped', 0)} scoped, "
+                             f"{rv.get('rejected', 0)} rejected"
+                             + (f" · worth a look: {'; '.join(rv['worth_a_look'])}" if rv.get("worth_a_look") else "")]))
+    rows.append(("Biggest risks", _items(d.get("risks"), str)))
+    na = env["next_action"]
+    rows.append(("Next", [f"{na['command']} ({na['by']})" + (f" — {na['why']}" if na.get("why") else "")]))
+    out = [f"{env['task_id']} — {s['title']}    {ICON[d['verdict']]}"]
+    for label, vals in rows:
+        for i, v in enumerate(vals):
+            out.append(f"{label if i == 0 else '':<17} {v}")
+    return "\n".join(out)
+
+
+def render_run(env, s):
+    d = env["data"]
+    out = [f"{env['task_id']} · session {d.get('session')} · stopped: {d['stop_reason'].upper()}"]
+    out += ["  " + x for x in board_lines(s)]
+    if d.get("commits"):
+        out.append(f"This run  {len(d['commits'])} commits: " + ", ".join(c.get("sha", "")[:7] for c in d["commits"]))
+    if d.get("decisions"):
+        out.append("Decisions " + "; ".join(x.get("id", "") + " " + x.get("text", "") for x in d["decisions"]))
+    b = d.get("block")
+    if b:
+        out.append(f"Question  {b.get('question')}")
+        for i, o in enumerate(b.get("options") or []):
+            out.append(f"          {i + 1}) {o}")
+    na = env["next_action"]
+    out.append(f"Next      {na['command']} ({na['by']})")
+    return "\n".join(out)
+
+
+def render_pr(env, s):
+    d = env["data"]
+    out = [f"{env['task_id']} · split: {d.get('split')}"]
+    for p in d["prs"]:
+        out.append(f"  {p['url']}  phases {','.join(p.get('phases') or [])}  {p.get('lines', '?')} lines")
+    for c in d.get("untracked_commits") or []:
+        out.append(f"  human commit {c.get('sha', '')[:7]}: {c.get('note', '')}")
+    return "\n".join(out)
+
+
+# ───────────────────────── reports ─────────────────────────
+
+def required_verdict(d, origin):
+    red = []
+    if any(q.get("blocking") for q in d.get("open_questions") or []):
+        red.append("a blocking open question")
+    if (d.get("rules") or {}).get("conflicts"):
+        red.append("a strict-rule conflict")
+    if red:
+        return "red", red
+    yellow = []
+    if any(a.get("changes_behaviour") for a in d.get("assumptions") or []):
+        yellow.append("an assumption that changes behaviour")
+    if any((x.get("severity") or "info") != "info" for x in d.get("security") or []):
+        yellow.append("a security flag")
+    if (d.get("rules") or {}).get("deviations_proposed"):
+        yellow.append("a proposed rule deviation")
+    if (d.get("reviews") or {}).get("worth_a_look"):
+        yellow.append("a rejected review finding worth a look")
+    if origin == "imported" and not (d.get("reviews") or {}).get("rounds"):
+        yellow.append("an imported plan without factory review")
+    for m in d.get("materials") or []:
+        if m.get("detail") == "insufficient" and m.get("used_in"):
+            yellow.append(f"the plan relies on {m.get('id')}, a material marked insufficient")
+        if m.get("deviation"):
+            yellow.append(f"the plan departs from {m.get('id')}")
+    return ("yellow", yellow) if yellow else ("green", [])
+
+
+def validate(kind, d, t):
+    s = t.s
+    miss = []
+    if kind == "plan":
+        for k, typ in [("verdict", str), ("what_you_get", str), ("must_look_at", list), ("assumptions", list),
+                       ("open_questions", list), ("security", list), ("rules", dict), ("reviews", dict),
+                       ("risks", list)]:
+            if not isinstance(d.get(k), typ):
+                miss.append(f"{k} ({typ.__name__})")
+        if miss:
+            raise FactoryError("plan result is missing: " + ", ".join(miss))
+        if d["verdict"] not in VERDICT_RANK:
+            raise FactoryError("verdict must be green, yellow or red")
+        known = {m["id"]: m for m in s.get("materials", [])}
+        mats = d.get("materials") or []
+        if not isinstance(mats, list):
+            raise FactoryError("materials must be a list")
+        for m in mats:
+            if not isinstance(m, dict) or m.get("id") not in known:
+                raise FactoryError(f"material {m.get('id') if isinstance(m, dict) else m} is not registered "
+                                   "(factory material <ID> add …)")
+            if m.get("detail") not in MATERIAL_DETAIL:
+                raise FactoryError(f"{m['id']}: detail must be one of {MATERIAL_DETAIL}")
+            for k in ("kind", "source", "file", "sha256"):
+                m[k] = known[m["id"]].get(k)
+        unlisted = sorted(set(known) - {m["id"] for m in mats})
+        if unlisted:
+            raise FactoryError(f"the brief must account for every registered material; missing: {', '.join(unlisted)}")
+        rv = d["reviews"]
+        files = plan_review_files(t)
+        last = max([int(m.group(1)) for f in files for m in [re.search(r"round(\d+)", f.name)] if m] or [0])
+        if last:
+            rv["rounds"] = last
+            rv["reviewers"] = round_reviewers(files, last)
+            rv["codex_unavailable"] = "codex" not in rv["reviewers"]
+        need, why = required_verdict(d, s.get("origin"))
+        if VERDICT_RANK[d["verdict"]] < VERDICT_RANK[need]:
+            raise FactoryError(f"verdict must be at least {need}: there is " + "; ".join(why))
+        d.setdefault("size", s.get("size"))
+        d.setdefault("detail", s.get("detail"))
+        d.setdefault("estimate", {}).setdefault("phases", len(s["phases"]))
+        d.setdefault("phases", [{k: p[k] for k in ("id", "title", "milestone", "depends_on")} for p in s["phases"]])
+    elif kind == "run":
+        if d.get("stop_reason") not in STOP_REASONS:
+            raise FactoryError(f"run result needs stop_reason in {STOP_REASONS}")
+        d.setdefault("session", s["current"].get("session"))
+        d["phases"] = [{"id": p["id"], "state": p["state"]} for p in s["phases"]]
+        issues = d.get("open_issues") or []
+        need = ("phase", "id", "severity", "text", "why_not_fixed")
+        if not isinstance(issues, list) or not all(isinstance(i, dict) and all(i.get(k) for k in need)
+                                                     for i in issues):
+            raise FactoryError(f"open_issues must be a list of {{{', '.join(need)}}}")
+        if any(i["severity"].lower().startswith("crit") for i in issues):
+            raise FactoryError("a Critical finding can't be an open issue: fix it, reject it with a reason, or block")
+        if d["stop_reason"] == "blocked" and not d.get("block"):
+            b = next((b for b in s["blockers"] if not b.get("answer")), None)
+            if b:
+                d["block"] = b
+    elif kind == "pr":
+        if not isinstance(d.get("prs"), list) or not all(isinstance(p, dict) and p.get("url") for p in d["prs"]):
+            raise FactoryError("pr result needs prs: [{url, phases, lines, commits}]")
+        d.setdefault("split", "single" if len(d["prs"]) == 1 else "multiple")
+    else:
+        raise FactoryError("kind must be plan, run or pr")
+    return d
+
+
+def store_result(t, kind, data):
+    data = validate(kind, data, t)
+    rdir = t.dir / "results"
+    rdir.mkdir(exist_ok=True)
+    seq = len(list(rdir.glob("*.json"))) + 1
+    if kind == "plan":
+        t.s["verdict"] = data["verdict"]
+    env = {"schema": f"factory.result.{kind}/v1", "task_id": t.id, "kind": kind, "seq": seq, "ts": now(),
+           "actor": {"type": actor(), "claude_session": CTX.claude_session},
+           "repo": {"path": str(CTX.root), "branch": git("rev-parse", "--abbrev-ref", "HEAD", check=False),
+                    "head": head_sha()},
+           "outcome": t.s["state"], "headline": "", "data": data, "artifacts": [],
+           # a plan result is shown at the human gate, so its next step is the one after review
+           "next_action": next_action({**t.s, "state": "awaiting_approval"} if kind == "plan" else t.s)}
+    for name in ("plan.md", "decisions.md", "summary.md"):
+        p = t.dir / name
+        if p.exists():
+            env["artifacts"].append({"path": name, "sha256": sha_file(p)})
+    if kind == "plan":
+        env["headline"] = f"{ICON[data['verdict']]} · {data.get('size')} · {len(t.s['phases'])} phases"
+        text = render_brief(env, t.s)
+        (t.dir / "brief.md").write_text("```text\n" + text + "\n```\n")
+        plan = t.dir / "plan.md"
+        if plan.exists():
+            body = plan.read_text()
+            new = re.sub(r"(<!-- factory:brief:start -->).*?(<!-- factory:brief:end -->)",
+                         lambda m: m.group(1) + "\n```text\n" + text + "\n```\n" + m.group(2), body, flags=re.S)
+            if new != body:
+                plan.write_text(new)
+    elif kind == "run":
+        env["headline"] = f"stopped: {data['stop_reason']}"
+        text = render_run(env, t.s)
+    else:
+        env["headline"] = f"{len(data['prs'])} PR(s)"
+        text = render_pr(env, t.s)
+    path = rdir / f"{seq:03d}-{kind}.json"
+    jwrite(path, env)
+    t.emit("result", {"kind": kind, "file": f"results/{path.name}", "sha256": sha_file(path)})
+    return text
+
+
+# ───────────────────────── commands: planning ─────────────────────────
+
+def cmd_init(a):
+    t = Task(a.task)
+    if t.exists():
+        st = t.load()
+        raise FactoryError(f"task {t.id} already exists (state {st['state']}, '{st['title']}'). "
+                           f"Show it with: factory status {t.id} --json", EXIT_EXISTS)
+    if (CTX.tmp / f"{t.id}.moved").exists():
+        raise FactoryError(f"task id {t.id} was used before: {(CTX.tmp / f'{t.id}.moved').read_text().strip()}",
+                           EXIT_EXISTS)
+    with t.locked():
+        (t.dir / "results").mkdir(parents=True, exist_ok=True)
+        (t.dir / "reviews" / "plan").mkdir(parents=True, exist_ok=True)
+        if not (t.dir / "decisions.md").exists():
+            (t.dir / "decisions.md").write_text(f"# Decisions — {t.id}\n\n")
+        t.s = {"schema": "factory.state/v1", "task_id": t.id, "title": a.title or t.id, "repo": str(CTX.root),
+               "origin": getattr(a, "origin", None) or "factory", "state": "intake", "detail": None,
+               "size": a.size, "verdict": None, "counters": {"question_rounds": 0, "questions": 0,
+                                                             "assumptions": 0, "adjust": 0},
+               "approved": None, "phases": [], "milestones_ok": [],
+               "current": {"phase": None, "session": None, "session_epoch": None, "checkpoint": None,
+                           "checkpoint_at": None, "checkpoint_epoch": None, "checkpoint_session": None},
+               "blockers": [], "finish_sha": None, "prs": [], "feedback": None, "claude_sessions": [],
+               "materials": [],
+               "created": now(), "updated": now()}
+        t.save()
+        t.emit("init", {"title": t.s["title"], "origin": t.s["origin"]})
+        # sessions that were bound before the task existed (e.g. by `/factory-plan … TASK` typed by the user)
+        bdir = CTX.tmp / ".factory-sessions"
+        if bdir.exists():
+            pending = []
+            for f in bdir.iterdir():
+                val = f.read_text().strip()
+                if val == t.id:
+                    t.s["claude_sessions"].append(f.name)
+                    t.emit("session_bound", {"claude_session": f.name})
+                elif val == "?" and time.time() - f.stat().st_mtime < 2 * 3600:
+                    pending.append(f)
+            # `/factory-plan <request>` without an id: the hook left a pending marker for that session
+            if len(pending) == 1:
+                pending[0].write_text(t.id)
+                t.s["claude_sessions"].append(pending[0].name)
+                t.emit("session_bound", {"claude_session": pending[0].name, "claimed_pending": True})
+            t.save()
+        index_put(t)
+    r = subprocess.run(["git", "check-ignore", "-q", "tmp/x"], cwd=CTX.root)
+    if r.returncode != 0:
+        print("warning: tmp/ is not gitignored; task folders should not be committed", file=sys.stderr)
+    print(f"Task {t.id} created in {t.dir} (state: intake).")
+    return t
+
+
+def cmd_intake(a):
+    t = Task(a.task).need()
+    with t.locked():
+        t.want("intake")
+        if a.detail not in DETAILS or a.size not in SIZES:
+            raise FactoryError(f"--detail one of {DETAILS}, --size one of {tuple(SIZES)}")
+        t.s.update(detail=a.detail, size=a.size)
+        t.s["counters"]["questions"] = a.questions
+        t.s["state"] = "drafting" if a.detail == "detailed" and a.questions == 0 else "clarifying"
+        t.emit("intake", {"detail": a.detail, "size": a.size, "questions": a.questions})
+        t.save()
+    print(f"{t.id}: detail {a.detail}, size {a.size} → {t.s['state']}")
+
+
+def cmd_question_round(a):
+    t = Task(a.task).need()
+    with t.locked():
+        t.want("clarifying")
+        c = t.s["counters"]
+        if c["question_rounds"] >= MAX_QUESTION_ROUNDS:
+            raise FactoryError(f"already {MAX_QUESTION_ROUNDS} question rounds: turn the remaining gaps into "
+                               "assumptions or blocking questions in the brief")
+        answers = json.loads(Path(a.answers).read_text()) if a.answers else []
+        if not isinstance(answers, list) or not all(isinstance(x, dict) and x.get("id") and "answer" in x
+                                                    for x in answers):
+            raise FactoryError('--answers: a JSON list of {"id": "Q-1", "question": "…", "answer": "…verbatim…", '
+                               '"decision": "…" (if it settles a choice), "default_used": true|false}')
+        c["question_rounds"] += 1
+        c["questions"] = c.get("questions_asked", 0) + (a.asked or len(answers))
+        c["questions_asked"] = c["questions"]
+        rnd = c["question_rounds"]
+        agreed = []
+        for x in answers:
+            if x.get("default_used"):
+                c["defaults_used"] = c.get("defaults_used", 0) + 1
+            elif x.get("decision"):
+                did = _append_decision(t, f"{x['decision']} · source: {x['id']} (\"{x['answer']}\") · round {rnd}",
+                                       agreed=True)
+                agreed.append({"id": did, "source": x["id"], "decision": x["decision"]})
+                t.emit("decide", {"id": did, "kind": "agreed", "source": x["id"], "text": x["decision"],
+                                  "answer": x["answer"]})
+        t.emit("question_round", {"round": rnd, "asked": a.asked or len(answers), "answers": answers})
+        t.save()
+    print(f"{t.id}: question round {rnd} recorded" + (f"; agreed decisions: {', '.join(d['id'] for d in agreed)}"
+                                                       if agreed else ""))
+
+
+def cmd_clarified(a):
+    t = Task(a.task).need()
+    with t.locked():
+        t.want("clarifying")
+        if a.rounds is not None and a.rounds != t.s["counters"]["question_rounds"]:
+            raise FactoryError(f"--rounds {a.rounds}, but {t.s['counters']['question_rounds']} round(s) were "
+                               "recorded with factory question-round")
+        t.s["counters"]["assumptions"] = a.assumptions
+        t.s["state"] = "drafting"
+        t.emit("clarified", {"rounds": t.s["counters"]["question_rounds"], "assumptions": a.assumptions})
+        t.save()
+    print(f"{t.id}: clarified → drafting")
+
+
+def cmd_plan_written(a):
+    t = Task(a.task).need()
+    with t.locked():
+        t.want("drafting")
+        plan = t.dir / "plan.md"
+        if not plan.exists():
+            raise FactoryError(f"write {plan} first (template: templates/plan.md)")
+        phases = parse_phases(plan.read_text())
+        t.s["phases"] = phases
+        t.s["size"] = t.s.get("size") or size_for(len(phases))
+        warn = ""
+        if t.s["size"] == "S" and len(phases) > 1:
+            warn = f" (warning: size S but {len(phases)} phases)"
+        t.s["state"] = "in_review"
+        t.emit("plan_written", {"phases": len(phases), "plan_sha256": sha_file(plan)})
+        t.save()
+    print(f"{t.id}: plan written, {len(phases)} phase(s): {', '.join(p['id'] for p in phases)} → in_review{warn}")
+
+
+def round_reviewers(paths, n):
+    """Reviewer names that wrote a round-n review (claude, codex, claude2…), excluding the synthesis."""
+    names = set()
+    for f in paths:
+        m = re.fullmatch(rf"(.+)_review_round{n}\.md", Path(f).name)
+        if m and m.group(1) != "combined":
+            names.add(m.group(1))
+    return sorted(names)
+
+
+def round_ok(paths, n):
+    """A review round counts when two independent reviewers wrote it and it was synthesised."""
+    names = [Path(f).name for f in paths]
+    return len(round_reviewers(paths, n)) >= 2 and f"combined_review_round{n}.md" in names
+
+
+def plan_review_files(t):
+    return list((t.dir / "reviews" / "plan").glob("*_review_round*.md"))
+
+
+def latest_result(t, kind):
+    files = sorted((t.dir / "results").glob(f"*-{kind}.json"))
+    return jread(files[-1]) if files else None
+
+
+def cmd_plan_reviewed(a):
+    t = Task(a.task).need()
+    with t.locked():
+        t.want("in_review")
+        need = t.rounds("plan_rounds")
+        files = plan_review_files(t)
+        missing = [n for n in range(1, need + 1) if not round_ok(files, n)]
+        if missing:
+            raise FactoryError(
+                f"size {t.s['size']} needs {need} plan review round(s). Round(s) {missing} incomplete in reviews/plan/: "
+                "each round needs claude_review_round<N>.md, codex_review_round<N>.md (or claude2_… if Codex is "
+                "unavailable) and combined_review_round<N>.md")
+        have = need
+        res = latest_result(t, "plan")
+        if not res:
+            raise FactoryError("write the Plan brief first: factory report <TASK> plan --file brief.json")
+        if res["data"]["verdict"] != a.verdict:
+            raise FactoryError(f"--verdict {a.verdict} differs from the brief's {res['data']['verdict']}")
+        shutil.copy(t.dir / "plan.md", t.dir / "reviews" / "plan" / "plan.at-review.md")
+        t.s["state"] = "awaiting_approval"
+        t.emit("plan_reviewed", {"verdict": a.verdict, "rounds": have, "plan_sha256": sha_file(t.dir / "plan.md")})
+        t.save()
+        index_put(t)
+    print(f"{t.id}: plan reviewed ({have} round(s)), verdict {ICON[a.verdict]} → awaiting_approval.\n"
+          f"Tell the user: type /factory-approve {t.id} to start, or say what to change.")
+
+
+def cmd_report(a):
+    t = Task(a.task).need()
+    data = json.loads(Path(a.file).read_text()) if a.file != "-" else json.load(sys.stdin)
+    with t.locked():
+        allowed = {"plan": ("in_review",), "run": ("implementing", "done"), "pr": ("done", "implementing")}
+        t.want(*allowed.get(a.kind, ("?",)))
+        text = store_result(t, a.kind, data)
+        t.save()
+    print(text)
+
+
+def cmd_import(a):
+    src = Path(a.file).resolve()
+    if not src.exists():
+        raise FactoryError(f"no such plan file: {src}")
+    t = Task(a.task)
+    if not t.exists():
+        cmd_init(argparse.Namespace(task=a.task, title=a.title, size=a.size, origin="imported"))
+    with t.locked():
+        t.want("intake", "drafting")
+        dest = t.dir / "plan.md"
+        if src != dest.resolve():
+            text = src.read_text()
+            if "<!-- factory:brief:start -->" not in text:
+                text = "<!-- factory:brief:start -->\n<!-- factory:brief:end -->\n\n" + text
+            dest.write_text(text)
+        phases = parse_phases(dest.read_text())
+        t.s.update(phases=phases, size=a.size or t.s.get("size") or size_for(len(phases)),
+                   origin="imported", detail=t.s.get("detail") or "detailed", state="in_review")
+        t.emit("import", {"source": str(src), "phases": len(phases), "plan_sha256": sha_file(dest),
+                          "skip_review": bool(a.skip_review)})
+        if a.skip_review:
+            brief = {"verdict": "yellow", "verdict_reason": "Imported plan; the factory did not review it.",
+                     "what_you_get": t.s["title"],
+                     "must_look_at": [{"ref": "plan.md", "why": "read the whole plan: no factory review",
+                                       "section": "all"}],
+                     "assumptions": [], "open_questions": [], "security": [], "rules": {}, "reviews": {"rounds": 0},
+                     "risks": ["no independent review of this plan"]}
+            text = store_result(t, "plan", brief)
+            t.s["state"] = "awaiting_approval"
+            t.emit("plan_review_skipped", {"reason": "imported with --skip-review"})
+        t.save()
+        index_put(t)
+    print(f"{t.id}: imported {src.name} with {len(phases)} phase(s), size {t.s['size']} → {t.s['state']}")
+    if a.skip_review:
+        print(text)
+    else:
+        print("Next: run the plan review rounds (/factory-plan steps C–G), then factory plan-reviewed.")
+
+
+def cmd_adopt(a):
+    if ".." not in a.range:
+        raise FactoryError("--range must be <base>..<head>, e.g. main..HEAD")
+    base, head = a.range.split("..", 1)
+    head = head or "HEAD"
+    commits = git("rev-list", "--reverse", f"{base}..{head}").split()
+    if not commits:
+        raise FactoryError(f"no commits in {a.range}")
+    t = cmd_init(argparse.Namespace(task=a.task, title=a.title, size=None, origin="adopted"))
+    with t.locked():
+        hs = git("rev-parse", head)
+        t.s.update(state="done", origin="adopted", size=None, finish_sha=hs,
+                   adopted={"range": a.range, "base": git("rev-parse", base), "head": hs, "commits": commits},
+                   phases=[{"id": "P01", "title": "adopted commits", "milestone": None, "depends_on": [],
+                            "state": "done", "sessions": [], "base_sha": git("rev-parse", base), "gate_reds": 0,
+                            "blocked_from": None}])
+        t.emit("adopt", {"range": a.range, "commits": len(commits), "head": hs})
+        t.save()
+        index_put(t)
+    print(f"{t.id}: adopted {len(commits)} commit(s) from {a.range} → done. Next: /factory-pr {t.id}")
+
+
+# ───────────────────────── commands: human gates ─────────────────────────
+
+def plan_sha_check(t):
+    ap = t.s.get("approved") or {}
+    cur = sha_file(t.dir / "plan.md")
+    if ap.get("plan_sha256") != cur:
+        raise FactoryError(f"plan.md changed after approval (approved {str(ap.get('plan_sha256'))[:12]}, now "
+                           f"{cur[:12]}). The human must approve again: /factory-approve {t.id}")
+
+
+def cmd_approve(a):
+    t = Task(a.task).need()
+    human_only("approve", t.id)
+    with t.locked():
+        target = a.target
+        if target:  # milestone go-ahead
+            if not (re.fullmatch(r"M\d+", target) or target == "all-milestones"):
+                raise FactoryError("approve target must be a milestone (M2) or all-milestones")
+            t.want("approved", "implementing", "awaiting_approval") if target == "all-milestones" \
+                else t.want("approved", "implementing")
+            if t.s["state"] != "awaiting_approval":
+                t.s["milestones_ok"].append("*" if target == "all-milestones" else target)
+                t.emit("milestone_ok", {"milestone": target, "by": approver_name()})
+                t.save()
+                print(f"Recorded: {t.id} may continue into {target}.")
+                return
+        t.want("awaiting_approval")
+        if t.s.get("verdict") == "red":
+            raise FactoryError("the brief is 🔴: answer its blocking questions first (tell the agent); "
+                               "it will re-issue the brief")
+        if CTX.via == "tty":
+            typed = input(f"Plan {t.id} · verdict {ICON.get(t.s.get('verdict'), '?')} · type the task id to approve: ")
+            if typed.strip() != t.id:
+                raise FactoryError("not approved")
+        plan = t.dir / "plan.md"
+        snap = t.dir / "reviews" / "plan" / "plan.at-review.md"
+        edited = 0
+        if snap.exists():
+            diff = difflib.unified_diff(snap.read_text().splitlines(), plan.read_text().splitlines(), lineterm="")
+            edited = sum(1 for x in diff if x[:1] in "+-" and not x.startswith(("+++", "---")))
+        t.s["approved"] = {"by": approver_name(), "at": now(), "plan_sha256": sha_file(plan), "via": CTX.via,
+                           "prompt_sha256": CTX.prompt_sha, "plan_lines_edited_after_review": edited}
+        if target == "all-milestones":
+            t.s["milestones_ok"].append("*")
+        t.s["state"] = "approved"
+        t.emit("approve", t.s["approved"])
+        t.save()
+        index_put(t)
+    print(f"Recorded human approval of {t.id} (verdict {ICON.get(t.s['verdict'], '?')}, plan sha "
+          f"{t.s['approved']['plan_sha256'][:12]}). Next: /factory-run {t.id}")
+
+
+def approver_name():
+    return git("config", "user.name", check=False) or os.environ.get("USER", "unknown")
+
+
+def cmd_adjust(a):
+    t = Task(a.task).need()
+    human_only("adjust", t.id)
+    with t.locked():
+        t.want("awaiting_approval", "approved")
+        cleared = None
+        if t.s["state"] == "approved":     # nothing built yet: re-planning clears the approval
+            cleared, t.s["approved"], t.s["milestones_ok"] = t.s["approved"], None, []
+        t.s["counters"]["adjust"] += 1
+        t.s["state"] = "drafting"
+        t.emit("adjust", {"note": a.note, "cycle": t.s["counters"]["adjust"], "cleared_approval": cleared})
+        t.save()
+    print(f"Recorded: {t.id} goes back to the planner (adjustment {t.s['counters']['adjust']}): {a.note}")
+
+
+def cmd_answer(a):
+    t = Task(a.task).need()
+    human_only("answer", t.id)
+    with t.locked():
+        t.want("implementing")
+        words = a.text.split()
+        pid = words[0] if words and re.fullmatch(r"P\d{2}", words[0]) else None
+        text = " ".join(words[1:]) if pid else a.text
+        blocked = [p for p in t.s["phases"] if p["state"] == "blocked" and (pid is None or p["id"] == pid)]
+        if not blocked:
+            raise FactoryError(f"{t.id} has no blocked phase{' ' + pid if pid else ''}")
+        p = blocked[0]
+        b = next(b for b in t.s["blockers"] if b["phase"] == p["id"] and not b.get("answer"))
+        b.update(answer=text, answered_at=now(), by=approver_name())
+        p["state"] = p.pop("blocked_from") or "building"
+        p["blocked_from"] = None
+        _append_decision(t, f"(human answer to {p['id']} {b['reason']} block) {text}")
+        t.emit("unblock", {"phase": p["id"], "reason": b["reason"], "question": b["question"], "answer": text})
+        t.save()
+    print(f"Recorded your answer for {t.id} {p['id']}; it continues in '{p['state']}'. Next: /factory-run {t.id}")
+
+
+# ───────────────────────── commands: implementation ─────────────────────────
+
+def tree_lock_path():
+    return CTX.tmp / ".factory-lock"
+
+
+def cmd_resume(a):
+    t = Task(a.task).need()
+    with t.locked():
+        t.want("approved", "implementing")
+        plan_sha_check(t)
+        active = [p for p in t.s["phases"] if p["state"] in ACTIVE or p["state"] == "blocked"]
+        if active:
+            p = active[0]
+            prev = p["sessions"][-1] if p["sessions"] else None
+            ss = f"{p['id']}-S{len(p['sessions']) + 1}"
+            p["sessions"].append(ss)
+            t.s["current"].update(phase=p["id"], session=ss, session_epoch=int(time.time()),
+                                  base_sha=p.get("base_sha"))
+            (t.dir / ss / "evidence").mkdir(parents=True, exist_ok=True)
+            t.emit("resume", {"from_session": prev, "to_session": ss, "phase_state": p["state"],
+                              "last_checkpoint": t.s["current"].get("checkpoint")})
+            t.save()
+            print(f"Resuming {t.id} as {ss} (phase {p['id']} in '{p['state']}').")
+            print("Read: plan.md (brief, decisions, invariants, rules, this phase), decisions.md, "
+                  f"the latest checkpoint and reviews under {p['id']}-S*/. Verify the checkpoint against git.")
+        else:
+            nxt, why = next_startable(t.s)
+            if nxt is not None and why is None:
+                print(f"No phase in progress. Next: factory start-phase {t.id} {nxt['id']}")
+            elif why == "milestone":
+                print(f"Waiting for the human at milestone {nxt['milestone']}: they type "
+                      f"/factory-approve {t.id} {nxt['milestone']}")
+            elif all(p["state"] == "done" for p in t.s["phases"]):
+                print(f"All phases done. Write summary.md, then: factory finish {t.id}")
+    print(status_text(t.s))
+
+
+def cmd_start_phase(a):
+    t = Task(a.task).need()
+    with t.locked():
+        t.want("approved", "implementing")
+        plan_sha_check(t)
+        p = t.phase(a.phase)
+        if p["state"] != "pending":
+            raise FactoryError(f"{p['id']} is '{p['state']}', not pending")
+        if any(x["state"] in ACTIVE for x in t.s["phases"]):
+            raise FactoryError("another phase of this task is in progress; finish it first (one phase at a time)")
+        done = {x["id"] for x in t.s["phases"] if x["state"] == "done"}
+        missing = [d for d in p["depends_on"] if d not in done]
+        if missing:
+            raise FactoryError(f"{p['id']} depends on {', '.join(missing)} (not done)")
+        nxt, why = next_startable(t.s)
+        if why == "milestone" and nxt["id"] == p["id"]:
+            raise FactoryError(f"{p['id']} starts milestone {p['milestone']}: the human tries the app first and "
+                               f"types /factory-approve {t.id} {p['milestone']}")
+        lf = tree_lock_path()
+        if lf.exists():
+            other = json.loads(lf.read_text()).get("task")
+            if other != t.id and Task(other).exists() and Task(other).load()["state"] == "implementing":
+                if not a.force_shared_tree:
+                    raise FactoryError(
+                        f"{other} is being implemented in this working tree. For parallel work, set up a second "
+                        f"working tree yourself (e.g. git worktree add ../<dir> <your branch>), then move this task "
+                        f"there: factory move {t.id} <path>")
+                t.emit("shared_tree_override", {"other_task": other})
+        CTX.tmp.mkdir(exist_ok=True)
+        lf.write_text(json.dumps({"task": t.id, "at": now()}))
+        ss = f"{p['id']}-S{len(p['sessions']) + 1}"
+        p.update(state="building", base_sha=head_sha())
+        p["sessions"].append(ss)
+        t.s["state"] = "implementing"
+        t.s["current"].update(phase=p["id"], session=ss, session_epoch=int(time.time()), base_sha=p["base_sha"])
+        (t.dir / ss / "evidence").mkdir(parents=True, exist_ok=True)
+        baseline = capture_dirty()
+        jwrite(t.dir / ss / "baseline.json", {"phase": p["id"], "head": p["base_sha"], "ts": now(),
+                                               "files": baseline})
+        p["baseline"] = f"{ss}/baseline.json"
+        t.emit("start_phase", {"phase": p["id"], "session": ss, "base_sha": p["base_sha"],
+                               "preexisting_dirty": sorted(baseline)})
+        t.save()
+    print(f"{t.id} {p['id']} started as {ss} (building). Tests first, then the change list; "
+          f"stage only your own changes and commit with: factory commit {t.id} -m \"…\"")
+    if baseline:
+        print(f"Already dirty before this phase (the user's work, keep it out of your commits): "
+              f"{', '.join(sorted(baseline))}")
+
+
+# ───────────────────────── dirty tree and commits made outside the CLI ─────────────────────────
+
+def capture_dirty():
+    """{path: fingerprint} of uncommitted changes outside tmp/. Tracked files: the changed lines of
+    `git diff HEAD` without hunk headers (so line shifts don't matter); untracked files: content hash."""
+    out = subprocess.run(["git", "status", "--porcelain=v1", "-z", "-uall"], cwd=CTX.root,
+                         capture_output=True, text=True).stdout
+    parts = out.split("\0")
+    files = {}
+    i = 0
+    while i < len(parts):
+        entry = parts[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        xy, path = entry[:2], entry[3:]
+        if xy[0] in "RC":                   # rename/copy: the next field is the old path
+            i += 1
+        if path == "tmp" or path.startswith("tmp/"):
+            continue
+        if xy == "??":
+            fp = CTX.root / path
+            files[path] = {"status": xy, "sha256": sha_file(fp) if fp.is_file() else None}
+        else:
+            diff = git("diff", "HEAD", "--", path, check=False)
+            body = [ln for ln in diff.splitlines()
+                    if ln[:1] in "+-" and not ln.startswith(("+++", "---"))]
+            files[path] = {"status": xy, "changes": sha_bytes("\n".join(body).encode())}
+    return files
+
+
+def dirty_vs_baseline(t, p):
+    """(beyond, preexisting, gone): uncommitted changes the agent added on top of the phase's baseline,
+    the user's own untouched dirty files, and baseline files that are no longer dirty."""
+    now_ = capture_dirty()
+    bpath = t.dir / p["baseline"] if p.get("baseline") else None
+    base = jread(bpath)["files"] if bpath and bpath.exists() else {}
+    beyond = sorted(f for f, fp in now_.items() if base.get(f) != fp)
+    pre = sorted(f for f, fp in now_.items() if base.get(f) == fp)
+    gone = sorted(f for f in base if f not in now_)
+    return beyond, pre, gone
+
+
+def commit_info(sha):
+    body = git("log", "-1", "--format=%B", sha)
+    lines = sum(int(x) for row in git("show", "--numstat", "--format=", sha).splitlines()
+                for x in row.split("\t")[:2] if x.isdigit())
+    files = [row.split("\t")[2] for row in git("show", "--numstat", "--format=", sha).splitlines()
+             if len(row.split("\t")) == 3]
+    return body, lines, files
+
+
+def recorded_commits(t):
+    return {e["data"].get("sha") for e in t.events() if e["type"] == "commit"}
+
+
+def sync_commits(t, p):
+    """Record commits made with plain `git commit` during the phase (CLI-23). Never rewrites history."""
+    if not p or not p.get("base_sha"):
+        return 0
+    known = recorded_commits(t)
+    new = 0
+    for h in git("rev-list", "--reverse", f"{p['base_sha']}..HEAD", check=False).split():
+        if h in known:
+            continue
+        body, lines, files = commit_info(h)
+        t.emit("commit", {"sha": h, "phase": p["id"], "subject": body.splitlines()[0] if body else "",
+                          "lines": lines, "files": files, "via": "git",
+                          "trailers": f"Factory-Task: {t.id}" in body, "author_kind": "unknown"})
+        new += 1
+    if new:
+        print(f"note: {new} commit(s) made without `factory commit` recorded for {p['id']}. "
+              "Say in your checkpoint which of them are yours.")
+    return new
+
+
+def open_criticals(t, p, n):
+    """Unchecked Critical items (`- [ ] C-…`) in the phase's latest combined review of round n."""
+    files = sorted(t.dir.glob(f"{p['id']}-S*/combined_review_round{n}.md"))
+    if not files:
+        return []
+    return [ln.strip() for ln in files[-1].read_text().splitlines()
+            if re.match(r"^\s*[-*]\s*\[ \]\s*C[\w-]*\d", ln)]
+
+
+def phase_files(t, p, name):
+    return sorted(t.dir.glob(f"{p['id']}-S*/{name}"))
+
+
+def phase_review_files(t, p, n):
+    return list(t.dir.glob(f"{p['id']}-S*/*_review_round{n}.md"))
+
+
+def review_round_ok(t, p, n):
+    return round_ok(phase_review_files(t, p, n), n)
+
+
+def phase_commit_count(t, p):
+    base = p.get("base_sha")
+    rng = f"{base}..HEAD" if base else "HEAD"
+    out = git("log", "--format=%H", f"--grep=^Factory-Task: {t.id}$", f"--grep=^Factory-Phase: {p['id']}$",
+              "--all-match", rng, check=False)
+    shas = set(out.split()) | {e["data"]["sha"] for e in t.events()
+                                 if e["type"] == "commit" and e["data"].get("phase") == p["id"]}
+    return len(shas)
+
+
+def cmd_step(a):
+    t = Task(a.task).need()
+    with t.locked():
+        t.want("implementing")
+        p = t.phase()
+        frm, to = p["state"], a.to
+        sd = t.session_dir()
+        code_rounds = t.rounds("code_rounds")
+        sync_commits(t, p)
+        if frm == "blocked":
+            raise FactoryError(f"{p['id']} is blocked; waiting for the human: /factory-answer {t.id} …")
+        key = (frm, to)
+        if key == ("building", "review_r1"):
+            if not phase_files(t, p, "implementation-notes.md"):
+                raise FactoryError(f"write {sd.name}/implementation-notes.md first")
+            if phase_commit_count(t, p) == 0:
+                raise FactoryError(f"no commits for {p['id']} yet (factory commit {t.id} -m …)")
+            if not (sd / "checkpoint.md").exists():
+                raise FactoryError("checkpoint first (factory checkpoint …)")
+        elif key == ("review_r1", "fixing"):
+            if not review_round_ok(t, p, 1):
+                raise FactoryError("review round 1 needs two reviewer files (*_review_round1.md) and "
+                                   "combined_review_round1.md")
+        elif key == ("fixing", "review_r2"):
+            if code_rounds < 2:
+                raise FactoryError(f"size {t.s['size']} has one code review round: factory step {t.id} gates")
+            if not (sd / "checkpoint.md").exists():
+                raise FactoryError("checkpoint first (factory checkpoint …)")
+        elif key == ("fixing", "gates"):
+            if code_rounds == 2 and not review_round_ok(t, p, 2):
+                raise FactoryError(f"size {t.s['size']}: run review round 2 first (factory step {t.id} review_r2)")
+            crit = open_criticals(t, p, code_rounds)
+            if crit:
+                raise FactoryError("unfixed Critical item(s) in the last review: " + " | ".join(crit)
+                                   + ". Fix them (mark [x]), reject with a verified reason, or factory block")
+        elif key == ("review_r2", "gates"):
+            if not review_round_ok(t, p, 2):
+                raise FactoryError("review round 2 needs two reviewer files and combined_review_round2.md")
+            crit = open_criticals(t, p, 2)
+            if crit:
+                raise FactoryError("unfixed Critical item(s) in combined_review_round2.md: " + " | ".join(crit)
+                                   + ". Fix them (mark [x]), reject with a verified reason, or factory block")
+        elif key == ("gates", "done"):
+            g = sd / "gates.json"
+            if not g.exists():
+                raise FactoryError(f"run the gates first: factory gates {t.id}")
+            gj = jread(g)
+            if not gj["all_green"]:
+                raise FactoryError("gates are red: factory step … fixing")
+            beyond, _, _ = dirty_vs_baseline(t, p)
+            if gj["head"] != head_sha() or gj.get("dirty") or beyond:
+                raise FactoryError("code changed since the gates ran, or there are uncommitted changes beyond the "
+                                   "user's own (" + (", ".join(beyond) or "-") + "): commit yours and re-run gates")
+        elif key == ("gates", "fixing"):
+            pass
+        else:
+            raise FactoryError(f"illegal transition {p['id']}: {frm} → {to}")
+        p["state"] = to
+        ev = {"phase": p["id"], "from": frm, "to": to}
+        if frm in ("review_r1", "review_r2"):
+            n = 1 if frm == "review_r1" else 2
+            ev["reviewers"] = round_reviewers(phase_review_files(t, p, n), n)
+        t.emit("step", ev)
+        t.save()
+    msg = f"{t.id} {p['id']}: {frm} → {to}"
+    if to == "done":
+        nxt, why = next_startable(t.s)
+        if all(x["state"] == "done" for x in t.s["phases"]):
+            msg += f". All phases done: write summary.md, then factory finish {t.id}"
+        elif nxt is not None and why is None:
+            msg += f". Next: factory start-phase {t.id} {nxt['id']}"
+        elif why == "milestone":
+            msg += f". Milestone {nxt['milestone']} next: stop and ask the human to try the app " \
+                   f"(they type /factory-approve {t.id} {nxt['milestone']})"
+    print(msg)
+
+
+def cmd_commit(a):
+    t = Task(a.task).need()
+    with t.locked():
+        t.want("implementing")
+        p = t.phase()
+        if p["state"] not in ("building", "fixing", "review_r2"):
+            raise FactoryError(f"commits happen while building or fixing; {p['id']} is '{p['state']}'")
+        staged = git("diff", "--cached", "--name-only", check=False).split("\n")
+        staged = [f for f in staged if f]
+        if not staged:
+            raise FactoryError("nothing staged. Stage only your own changes first: git add <paths>, or for a "
+                               "file the user had also changed, git apply --cached <your-hunks.patch>")
+        if any(f == "tmp" or f.startswith("tmp/") for f in staged):
+            raise FactoryError("tmp/ is staged; task folders are never committed: git restore --staged tmp")
+        sync_commits(t, p)
+        ss = t.s["current"]["session"]
+        git("commit", "-q", "-m", f"{t.id} {p['id']}: {a.message}",
+            "-m", f"Factory-Task: {t.id}\nFactory-Phase: {p['id']}\nFactory-Session: {ss}")
+        sha = head_sha()
+        _, lines, files = commit_info(sha)
+        t.emit("commit", {"sha": sha, "phase": p["id"], "subject": a.message, "lines": lines, "files": files,
+                          "via": "factory", "trailers": True, "author_kind": "agent"})
+        t.save()
+    print(f"{sha[:7]} {t.id} {p['id']}: {a.message} ({lines} lines). Now: factory checkpoint {t.id} \"… | next: …\"")
+
+
+def cmd_checkpoint(a):
+    t = Task(a.task).need()
+    with t.locked():
+        t.want("implementing")
+        p = t.phase()
+        sd = t.session_dir()
+        if p["state"] in ACTIVE:
+            sync_commits(t, p)
+        f = sd / "checkpoint.md"
+        old = f.read_text() if f.exists() else f"# Checkpoint — {t.id} {sd.name}\n\nNewest first.\n\n"
+        head, _, rest = old.partition("\n\n## ")
+        entry = f"## {now()} · step: {p['state']}\n{a.text}\n"
+        f.write_text(head + "\n\n" + entry + ("\n## " + rest if rest else ""))
+        t.s["current"].update(checkpoint=a.text, checkpoint_at=now(), checkpoint_epoch=int(time.time()),
+                              checkpoint_session=sd.name)
+        t.emit("checkpoint", {"text": a.text, "phase_state": p["state"]})
+        t.save()
+    print(f"checkpoint saved ({sd.name})")
+
+
+def is_stale(s, max_age):
+    cur = s["current"]
+    if s["state"] != "implementing" or not cur.get("phase"):
+        return False
+    p = next((x for x in s["phases"] if x["id"] == cur["phase"]), None)
+    if not p or p["state"] not in ACTIVE:
+        return False
+    ref = cur.get("checkpoint_epoch") if cur.get("checkpoint_session") == cur.get("session") else None
+    ref = ref or cur.get("session_epoch") or 0
+    return time.time() - ref > max_age
+
+
+def cmd_checkpoint_stale(a):
+    tasks = [Task(a.task).need()] if a.task else all_tasks()
+    for t in tasks:
+        t.load()
+        if is_stale(t.s, a.max_age):
+            if not a.quiet:
+                print(f"{t.id}: checkpoint older than {a.max_age}s")
+            return 0
+    return 1
+
+
+def _append_decision(t, text, agreed=False):
+    """decisions.md is the single decision log: D-A<n> agreed while planning (sticky), D-<n> during the run."""
+    f = t.dir / "decisions.md"
+    body = f.read_text() if f.exists() else f"# Decisions — {t.id}\n\n"
+    prefix = "D-A" if agreed else "D-"
+    n = len(re.findall(rf"^- {prefix}\d+", body, flags=re.M)) + 1
+    ph = "plan" if agreed else (t.s["current"].get("phase") or "plan")
+    f.write_text(body + f"- {prefix}{n} ({now()}, {ph}): {text}\n")
+    return f"{prefix}{n}"
+
+
+def cmd_decide(a):
+    t = Task(a.task).need()
+    with t.locked():
+        did = _append_decision(t, a.text)
+        t.emit("decide", {"id": did, "text": a.text})
+        t.save()
+    print(f"{did} recorded")
+
+
+def _block(t, p, reason, question):
+    p["blocked_from"] = p["state"]
+    p["state"] = "blocked"
+    t.s["blockers"].append({"phase": p["id"], "reason": reason, "question": question, "at": now()})
+    t.emit("block", {"phase": p["id"], "reason": reason, "question": question})
+
+
+def cmd_block(a):
+    t = Task(a.task).need()
+    if a.reason not in BLOCK_REASONS:
+        raise FactoryError(f"--reason must be one of {BLOCK_REASONS}")
+    with t.locked():
+        t.want("implementing")
+        p = t.phase(a.phase)
+        if p["state"] not in ACTIVE:
+            raise FactoryError(f"{p['id']} is '{p['state']}'")
+        _block(t, p, a.reason, a.question)
+        t.save()
+    print(f"{t.id} {p['id']} BLOCKED ({a.reason}). Ask the user, then stop:\n  {a.question}\n"
+          f"They answer by typing: /factory-answer {t.id} {p['id']} <answer>")
+
+
+def gate_plan():
+    cfg = load_cfg()
+    user = cfg.get("gates", {})
+    plan = []
+    for name, d in DEFAULT_GATES:
+        merged = {**d, **user.get(name, {})}
+        if d.get("mandatory"):
+            merged["mandatory"] = True
+        plan.append((name, merged))
+    for name, d in user.items():
+        if name not in dict(DEFAULT_GATES):
+            plan.append((name, d))
+    if rule_checks():
+        plan.append(("rules", {"internal": "rules"}))
+    hi = cfg.get("hidden_invariants")
+    if hi and hi.get("cmd"):
+        plan.append(("hidden_invariants", {"cmd": hi["cmd"], "hidden": True}))
+    return plan
+
+
+def tool_present(cmd):
+    try:
+        first = shlex.split(cmd)[0]
+    except (ValueError, IndexError):
+        return True
+    return first in ("!", "[", "test", "true", "false", "cd", "set", "(") or shutil.which(first) is not None
+
+
+def rule_checks():
+    out = []
+    d = CTX.root / "ai-rules"
+    if not d.is_dir():
+        return out
+    for f in sorted(d.glob("*.md")):
+        rid = None
+        for line in f.read_text().splitlines():
+            m = re.match(r"^##\s+(R-[A-Za-z0-9-]+)", line)
+            if m:
+                rid = m.group(1)
+            m = re.match(r"^check:\s*(.+)$", line)
+            if m and rid:
+                out.append((rid, m.group(1), f.name))
+    return out
+
+
+def run_rule_checks():
+    res = []
+    for rid, cmd, fname in rule_checks():
+        r = subprocess.run(cmd, shell=True, cwd=CTX.root, capture_output=True, text=True)
+        res.append({"rule": rid, "file": fname, "cmd": cmd, "result": "pass" if r.returncode == 0 else "fail"})
+    return res
+
+
+def cmd_rules_check(a):
+    res = run_rule_checks()
+    for r in res:
+        print(f"{r['result']:<4} {r['rule']} ({r['file']}): {r['cmd']}")
+    if not res:
+        print("no `check:` lines in ai-rules/")
+    return 1 if any(r["result"] == "fail" for r in res) else 0
+
+
+def cmd_gates(a):
+    t = Task(a.task).need()
+    with t.locked():
+        t.want("implementing")
+        p = t.phase()
+        if p["state"] != "gates":
+            raise FactoryError(f"{p['id']} is '{p['state']}'; gates run in state 'gates'")
+        sd = t.session_dir()
+        beyond, pre, gone = dirty_vs_baseline(t, p)
+        dirty = bool(beyond)
+        results = {}
+        for name, g in gate_plan():
+            t0 = time.time()
+            if g.get("internal") == "rules":
+                rr = run_rule_checks()
+                results[name] = {"result": "fail" if any(r["result"] == "fail" for r in rr) else "pass",
+                                 "rules": rr}
+                continue
+            cmd = g["cmd"]
+            if not tool_present(cmd):
+                if g.get("if_missing") == "skip" and not g.get("never_skip"):
+                    results[name] = {"result": "skipped", "why": f"tool not installed: {cmd.split()[0]}"}
+                else:
+                    results[name] = {"result": "fail", "why": f"tool not installed: {cmd.split()[0]}"}
+                continue
+            r = subprocess.run(cmd, shell=True, cwd=CTX.root, capture_output=True, text=True)
+            entry = {"result": "pass" if r.returncode == 0 else "fail", "seconds": round(time.time() - t0, 2)}
+            if not g.get("hidden"):
+                log = sd / "evidence" / f"gate-{name}.log"
+                log.write_text(f"$ {cmd}\n{r.stdout}{r.stderr}")
+                entry["log"] = f"evidence/{log.name}"
+            results[name] = entry
+        green = all(v["result"] in ("pass", "skipped") for v in results.values())
+        gj = {"phase": p["id"], "session": sd.name, "attempt": p["gate_reds"] + 1, "head": head_sha(),
+              "dirty": dirty, "dirty_files": beyond, "preexisting_dirty": pre, "baseline_gone": gone,
+              "ts": now(), "all_green": green and not dirty, "results": results}
+        jwrite(sd / "gates.json", gj)
+        t.emit("gate_result", {"phase": p["id"], "all_green": gj["all_green"], "dirty": dirty,
+                               "results": {k: v["result"] for k, v in results.items()}})
+        if not gj["all_green"]:
+            p["gate_reds"] += 1
+            if p["gate_reds"] >= MAX_GATE_REDS:
+                red = [k for k, v in results.items() if v["result"] == "fail"]
+                _block(t, p, "gate-unfixable", f"Gates still red after {p['gate_reds']} attempts: {', '.join(red)}. "
+                                               "How should we proceed?")
+        t.save()
+    for k, v in results.items():
+        mark = {"pass": "✔", "fail": "✘", "skipped": "–"}[v["result"]]
+        print(f"  {mark} {k:<18} {v['result']}" + (f" ({v['why']})" if v.get("why") else ""))
+    if dirty:
+        print(f"  ✘ uncommitted changes beyond the user's own: {', '.join(beyond)} (commit yours first; if they are "
+              "the user's new edits, ask them)")
+    if pre:
+        print(f"  · ran with the user's own uncommitted files present: {', '.join(pre)}")
+    if gone:
+        print(f"  ! no longer dirty since the phase started (were they committed?): {', '.join(gone)}")
+    if gj["all_green"]:
+        print(f"GREEN. Next: factory step {t.id} done")
+    elif p["state"] == "blocked":
+        print(f"RED for the {MAX_GATE_REDS}rd time → blocked (gate-unfixable). Ask the human, then stop.")
+    else:
+        print(f"RED (attempt {p['gate_reds']}/{MAX_GATE_REDS}). Next: factory step {t.id} fixing")
+
+
+def cmd_finish(a):
+    t = Task(a.task).need()
+    with t.locked():
+        t.want("implementing")
+        notdone = [p["id"] for p in t.s["phases"] if p["state"] != "done"]
+        if notdone:
+            raise FactoryError(f"phases not done: {', '.join(notdone)}")
+        if t.s["phases"]:
+            sync_commits(t, t.s["phases"][-1])
+        if not (t.dir / "summary.md").exists():
+            raise FactoryError(f"write {t.dir}/summary.md first (done, deviations, open issues, readiness, commits)")
+        t.s.update(state="done", finish_sha=head_sha())
+        t.s["current"].update(phase=None, session=None)
+        lf = tree_lock_path()
+        if lf.exists() and json.loads(lf.read_text()).get("task") == t.id:
+            lf.unlink()
+        t.emit("finish", {"finish_sha": t.s["finish_sha"], "summary_sha256": sha_file(t.dir / "summary.md")})
+        t.save()
+        index_put(t)
+    print(f"{t.id} done at {t.s['finish_sha'][:7]}. Ask the user for two optional 1–5 ratings (plan, "
+          f"implementation) → factory feedback {t.id} --plan N --impl N \"…\". PRs are optional: /factory-pr {t.id}")
+
+
+def cmd_feedback(a):
+    t = Task(a.task).need()
+    for v in (a.plan, a.impl):
+        if v is not None and not 1 <= v <= 5:
+            raise FactoryError("ratings are 1–5")
+    with t.locked():
+        t.s["feedback"] = {"plan": a.plan, "impl": a.impl, "comment": a.comment, "at": now()}
+        t.emit("feedback", t.s["feedback"])
+        t.save()
+    print("feedback recorded")
+
+
+def cmd_pr_opened(a):
+    t = Task(a.task).need()
+    with t.locked():
+        t.want("done", "implementing") if a.partial else t.want("done")
+        t.s["prs"].append({"url": a.url, "at": now()})
+        t.emit("pr_opened", {"url": a.url, "partial": bool(a.partial)})
+        t.save()
+    print(f"recorded PR {a.url}")
+
+
+def cmd_archive(a):
+    t = Task(a.task).need()
+    with t.locked():
+        dest = CTX.home / "archive" / CTX.root.name / t.id
+        t.emit("archive", {"to": str(dest)})
+        t.save()
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.copytree(t.dir, dest, ignore=shutil.ignore_patterns(".lock"))
+    print(f"archived to {dest}")
+
+
+# ───────────────────────── commands: views, audit, parallel ─────────────────────────
+
+def mermaid(s):
+    cls = {"done": "done", "blocked": "blocked", "pending": "pending"}
+    out = ["flowchart LR"]
+    for p in s["phases"]:
+        out.append(f'  {p["id"]}["{p["id"]} {p["title"][:28]}<br/>{p["state"]}"]:::{cls.get(p["state"], "active")}')
+        for d in p["depends_on"]:
+            out.append(f"  {d} --> {p['id']}")
+    out += ["  classDef done fill:#0b7a3e,color:#fff", "  classDef blocked fill:#b45309,color:#fff",
+            "  classDef active fill:#0781fe,color:#fff", "  classDef pending fill:#e5e7eb,color:#111"]
+    return "\n".join(out)
+
+
+def status_json(t):
+    s = json.loads(json.dumps(t.s))
+    cur = s["current"]
+    if cur.get("phase"):
+        p = next(x for x in s["phases"] if x["id"] == cur["phase"])
+        cur.update(step=p["state"], base_sha=p.get("base_sha"),
+                   range=f"{p.get('base_sha')}..HEAD" if p.get("base_sha") else None)
+    res = latest_result(t, "plan")
+    brief = None
+    if res:
+        d = res["data"]
+        brief = {"headline": res.get("headline"), "verdict": d.get("verdict"), "confidence": d.get("confidence"),
+                 "what_you_get": d.get("what_you_get"), "file": "brief.md"}
+    return {**s, "exists": True, "brief": brief, "next_action": next_action(s)}
+
+
+def cmd_status(a):
+    if a.task and not a.all:
+        t = Task(a.task)
+        if a.json and not t.exists():
+            moved = CTX.tmp / f"{t.id}.moved"
+            print(json.dumps({"task_id": t.id, "exists": False,
+                              "moved": moved.read_text().strip() if moved.exists() else None}))
+            return
+        t.need()
+        t.load()
+        if a.json:
+            print(json.dumps(status_json(t), indent=2, ensure_ascii=False))
+        elif a.mermaid:
+            print(mermaid(t.s))
+        else:
+            print(status_text(t.s))
+        return
+    tasks = all_tasks()
+    if a.active:
+        tasks = [t for t in tasks if t.s["state"] != "done"]
+    if a.json:
+        print(json.dumps([status_json(t) for t in tasks], indent=2, ensure_ascii=False))
+        return
+    for t in tasks:
+        na = next_action(t.s)
+        cur = t.s["current"]
+        where = f" · {cur['phase']} {t.phase(cur['phase'])['state']}" if cur.get("phase") else ""
+        line = f"{t.id} · {t.s['state']}{where} · next ({na['by']}): {na['command']}"
+        print(line if a.short else line + (f"\n    {t.s['title']}" if t.s.get("title") != t.id else ""))
+    if not tasks:
+        print("no factory tasks here")
+
+
+def task_metrics(t):
+    s, ev = t.s, t.events()
+    types = Counter(e["type"] for e in ev)
+    after_approval = False
+    prompts_after = 0
+    for e in ev:
+        if e["type"] == "approve":
+            after_approval = True
+        if e["type"] == "user_prompt" and after_approval and not (e["data"].get("slash") or "").startswith(
+                "factory-"):
+            prompts_after += 1
+    follow = {"commits": 0, "lines": 0, "files": []}
+    if s.get("finish_sha") and s.get("origin") != "adopted":
+        task_files = set(git("log", "--format=", "--name-only", f"--grep=^Factory-Task: {t.id}$",
+                             check=False).split())
+        known = recorded_commits(t)
+        task_files |= {f for e in ev if e["type"] == "commit" for f in e["data"].get("files", [])}
+        for h in git("rev-list", f"{s['finish_sha']}..HEAD", check=False).split():
+            if h in known or f"Factory-Task: {t.id}" in git("log", "-1", "--format=%B", h):
+                continue
+            hit = 0
+            for row in git("show", "--numstat", "--format=", h).splitlines():
+                parts = row.split("\t")
+                if len(parts) == 3 and parts[2] in task_files:
+                    hit += sum(int(x) for x in parts[:2] if x.isdigit())
+                    follow["files"].append(parts[2])
+            if hit:
+                follow["commits"] += 1
+                follow["lines"] += hit
+    follow["files"] = sorted(set(follow["files"]))
+    ts = [datetime.strptime(e["ts"], "%Y-%m-%dT%H:%M:%SZ") for e in ev]
+    return {
+        "task_id": t.id, "title": s["title"], "origin": s.get("origin"), "state": s["state"], "size": s.get("size"),
+        "detail": s.get("detail"), "verdict": s.get("verdict"),
+        "intake": {"question_rounds": s["counters"]["question_rounds"], "assumptions": s["counters"]["assumptions"]},
+        "plan": {"adjust_cycles": s["counters"]["adjust"],
+                 "lines_edited_by_human_before_approval": (s.get("approved") or {}).get(
+                     "plan_lines_edited_after_review"),
+                 "phases": len(s["phases"])},
+        "implementation": {
+            "commits": types["commit"],
+            "commits_without_factory": sum(1 for e in ev if e["type"] == "commit" and e["data"].get("via") == "git"),
+            "decisions": types["decide"], "resumes": types["resume"],
+            "blocks": dict(Counter(e["data"]["reason"] for e in ev if e["type"] == "block")),
+            "gate_reds": sum(1 for e in ev if e["type"] == "gate_result" and not e["data"]["all_green"]),
+            "sessions_per_phase": {p["id"]: len(p["sessions"]) for p in s["phases"]},
+            "prompts_after_approval": prompts_after,
+            "agent_edits": types["agent_edit"], "compactions": types["compact"],
+            "follow_up_after_finish": follow},
+        "feedback": s.get("feedback"),
+        "duration_h": round((max(ts) - min(ts)).total_seconds() / 3600, 2) if ts else None,
+        "claude_sessions": s.get("claude_sessions", []),
+    }
+
+
+def cmd_metrics(a):
+    out = []
+    for t in all_tasks():
+        upd = datetime.strptime(t.s["updated"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        if a.since_days and (datetime.now(timezone.utc) - upd).days > a.since_days:
+            continue
+        out.append(task_metrics(t))
+    if a.json:
+        print(json.dumps({"schema": "factory.metrics/v1", "repo": str(CTX.root), "generated": now(), "tasks": out},
+                         indent=2, ensure_ascii=False))
+        return
+    for m in out:
+        i = m["implementation"]
+        print(f"{m['task_id']} {m['size']} {m['verdict']} · q-rounds {m['intake']['question_rounds']} · adjust "
+              f"{m['plan']['adjust_cycles']} · commits {i['commits']} · resumes {i['resumes']} · blocks {i['blocks']} "
+              f"· gate reds {i['gate_reds']} · follow-up {i['follow_up_after_finish']['commits']} commits/"
+              f"{i['follow_up_after_finish']['lines']} lines · rating {m['feedback']}")
+
+
+def cmd_verify(a):
+    t = Task(a.task).need()
+    prev = "GENESIS"
+    evs = t.events()
+    for e in evs:
+        h = e.pop("hash")
+        if e["prev_hash"] != prev:
+            print(f"BROKEN: event {e['seq']} does not follow the previous one (prev_hash mismatch)")
+            return 1
+        if sha_bytes(canon(e).encode()) != h:
+            print(f"BROKEN: event {e['seq']} ({e['type']}) was modified")
+            return 1
+        prev = h
+    print(f"OK: {len(evs)} events, hash chain intact")
+    return 0
+
+
+def _drop_bindings(tid, root_tmp=None):
+    d = (root_tmp or CTX.tmp) / ".factory-sessions"
+    if d.exists():
+        for f in d.iterdir():
+            if f.read_text().strip() == tid:
+                f.unlink()
+
+
+def cmd_move(a):
+    """Move a task folder to another working tree of the same repo. Never creates or switches branches."""
+    t = Task(a.task).need()
+    dest_root = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=Path(a.path).resolve(),
+                                    capture_output=True, text=True).stdout.strip() or "")
+    if not dest_root.parts or not (dest_root / ".git").exists():
+        raise FactoryError(f"{a.path} is not a git working tree (create one yourself, e.g. git worktree add …)")
+    if dest_root.resolve() == CTX.root.resolve():
+        raise FactoryError("that is this working tree")
+    dest = dest_root / "tmp" / t.id
+    if dest.exists():
+        raise FactoryError(f"{dest} already exists")
+    with t.locked():
+        if any(p["state"] in ACTIVE for p in t.s["phases"]):
+            raise FactoryError("a phase is in progress here; finish or block it before moving the task")
+        t.emit("move", {"from": str(t.dir), "to": str(dest), "branch_there": git("rev-parse", "--abbrev-ref",
+                                                                              "HEAD", check=False, cwd=dest_root)})
+        t.s["repo"] = str(dest_root)
+        t.save()
+    lf = tree_lock_path()
+    if lf.exists() and json.loads(lf.read_text()).get("task") == t.id:
+        lf.unlink()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(t.dir), str(dest))
+    (CTX.tmp / f"{t.id}.moved").write_text(f"moved to {dest}\n")
+    _drop_bindings(t.id)
+    print(f"{t.id} moved to {dest}. Open a new Claude Code session in {dest_root} and type /factory-run {t.id}")
+
+
+def cmd_rename(a):
+    t = Task(a.task).need()
+    human_only("rename", t.id)
+    new = Task(a.new)
+    if new.exists() or (CTX.tmp / f"{new.id}.moved").exists():
+        raise FactoryError(f"task id {new.id} is already used")
+    with t.locked():
+        if t.s["state"] not in PLANNING + ("awaiting_approval", "approved"):
+            raise FactoryError(f"{t.id} is '{t.s['state']}': commits already carry this id; start a follow-up "
+                               "task instead of renaming")
+        t.emit("rename", {"from": t.id, "to": new.id})
+        t.s["task_id"] = new.id
+        t.save()
+    shutil.move(str(t.dir), str(new.dir))
+    (CTX.tmp / f"{t.id}.moved").write_text(f"renamed to {new.id}\n")
+    d = CTX.tmp / ".factory-sessions"
+    if d.exists():
+        for f in d.iterdir():
+            if f.read_text().strip() == t.id:
+                f.write_text(new.id)
+    new.load()
+    index_put(new)
+    print(f"Renamed {t.id} → {new.id}.")
+
+
+def cmd_discard(a):
+    t = Task(a.task).need()
+    human_only("discard", t.id)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = CTX.home / "archive" / CTX.root.name / f"{t.id}-discarded-{stamp}"
+    with t.locked():
+        t.emit("discard", {"from_state": t.s["state"], "reason": a.reason, "to": str(dest)})
+        t.s.update(discarded=True, discarded_at=now(), discard_reason=a.reason)
+        t.save()
+        index_put(t)
+    lf = tree_lock_path()
+    if lf.exists() and json.loads(lf.read_text()).get("task") == t.id:
+        lf.unlink()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(t.dir), str(dest))
+    (dest / ".lock").unlink(missing_ok=True)
+    _drop_bindings(t.id)
+    print(f"Discarded {t.id}; kept at {dest}. The id is free again.")
+
+
+def _slug(text, n=40):
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:n] or "material"
+
+
+def cmd_material(a):
+    t = Task(a.task).need()
+    if a.action == "list":
+        t.load()
+        for m in t.s.get("materials", []):
+            print(f"{m['id']} {m['kind']:<10} {m['file']}  ← {m['source']}")
+        if not t.s.get("materials"):
+            print("no materials")
+        return
+    if not a.source:
+        raise FactoryError("usage: factory material <ID> add <path|url> --kind <kind> [--file <saved copy>]")
+    if a.kind not in MATERIAL_KINDS:
+        raise FactoryError(f"--kind must be one of {MATERIAL_KINDS}")
+    is_url = bool(re.match(r"^[a-z][a-z0-9+.-]*://", a.source))
+    local = Path(a.file) if a.file else (None if is_url else Path(a.source))
+    if local is None:
+        raise FactoryError("for a URL, save what you fetched (issue text, comments) to a file and pass --file <it>")
+    if not local.is_file():
+        raise FactoryError(f"no such file: {local}")
+    with t.locked():
+        if t.s["state"] not in PLANNING:
+            raise FactoryError(f"materials are added while planning; {t.id} is '{t.s['state']}'")
+        mats = t.s.setdefault("materials", [])
+        n = len(mats) + 1
+        name = f"{n}-{_slug(a.title or (a.source.rstrip('/').split('/')[-1] if is_url else local.stem))}" \
+               f"{local.suffix or '.md'}"
+        (t.dir / "inputs").mkdir(exist_ok=True)
+        shutil.copy(local, t.dir / "inputs" / name)
+        m = {"id": f"MAT-{n}", "kind": a.kind, "source": a.source, "file": f"inputs/{name}",
+             "sha256": sha_file(t.dir / "inputs" / name), "added": now()}
+        mats.append(m)
+        t.emit("material", m)
+        t.save()
+    print(f"{m['id']} ({a.kind}) saved as {m['file']}")
+
+
+def cmd_watch(a):
+    """Print new events as they are appended (for terminals, dashboards, notifications)."""
+    t = Task(a.task).need()
+    f = t.dir / "events.jsonl"
+    seen = 0 if a.from_start else len(t.events())
+    deadline = time.time() + a.timeout if a.timeout else None
+    try:
+        while deadline is None or time.time() < deadline:
+            lines = f.read_text().splitlines() if f.exists() else []
+            for ln in lines[seen:]:
+                e = json.loads(ln)
+                if a.json:
+                    print(ln, flush=True)
+                else:
+                    who = e["actor"]["type"]
+                    print(f"{e['ts']} #{e['seq']:<4} {e['type']:<14} {who:<6} {e.get('phase') or '':<4} "
+                          f"{json.dumps(e['data'], ensure_ascii=False)[:100]}", flush=True)
+            seen = len(lines)
+            time.sleep(0.3)
+    except KeyboardInterrupt:
+        pass
+
+
+DEPENDENCIES = [
+    ("python3", True, "the factory CLI itself"),
+    ("git", True, "everything"),
+    ("jq", True, "guard.sh (secrets / production / human-only command guard)"),
+    ("codex", False, "the second, different-model reviewer; falls back to a second Claude reviewer"),
+    ("gitleaks", False, "the secrets gate (mandatory: phases can't finish without it unless the repo configures "
+                        "another secrets command)"),
+    ("semgrep", False, "the SAST gate (can be configured as skipped, shown as skipped)"),
+    ("osv-scanner", False, "the dependency-vulnerability gate (can be configured as skipped)"),
+]
+
+
+def _merge_hooks(settings, ours):
+    added = 0
+    hooks = settings.setdefault("hooks", {})
+    for event, groups in ours.get("hooks", {}).items():
+        have = {h.get("command") for g in hooks.get(event, []) for h in g.get("hooks", [])}
+        for g in groups:
+            if all(h.get("command") in have for h in g.get("hooks", [])):
+                continue
+            hooks.setdefault(event, []).append(g)
+            added += 1
+    if settings.get("cleanupPeriodDays", 0) < ours.get("cleanupPeriodDays", 0):
+        settings["cleanupPeriodDays"] = ours["cleanupPeriodDays"]
+    return added
+
+
+def cmd_install(a):
+    """Install the factory for Claude Code (see INSTALL.md). Never overwrites a file that differs unless --force;
+    merges settings.json (backup kept); reports missing dependencies and what they disable."""
+    import filecmp
+    src = Path(__file__).resolve().parents[1]
+    cdir = Path(a.claude_dir).expanduser().resolve() if a.claude_dir else Path.home() / ".claude"
+    bdir = Path(a.bin_dir).expanduser().resolve() if a.bin_dir else Path.home() / ".local" / "bin"
+    fdir = cdir / "factory"
+    pairs = [(f, cdir / "commands" / f.name) for f in sorted((src / "commands").glob("factory-*.md"))]
+    pairs += [(f, cdir / "agents" / f.name) for f in sorted((src / "agents").glob("factory-*.md"))]
+    pairs += [(f, fdir / "templates" / f.relative_to(src / "templates"))
+              for f in sorted((src / "templates").rglob("*")) if f.is_file()]
+    pairs += [(f, fdir / "hooks" / f.name) for f in sorted((src / "hooks").glob("*.sh"))]
+    pairs += [(src / n, fdir / n) for n in ("data-contract.md", "factory.workflow.yaml")]
+    pairs.append((src / "bin" / "factory", bdir / "factory"))
+
+    ours = json.loads((src / "hooks" / "settings.json").read_text())
+    if cdir != Path.home() / ".claude":
+        ours = json.loads(json.dumps(ours).replace("$HOME/.claude", str(cdir)))
+    target = cdir / "settings.json"
+    current = json.loads(target.read_text()) if target.exists() else {}
+    merged = json.loads(json.dumps(current))
+    added = _merge_hooks(merged, ours)
+
+    print(("DRY RUN — nothing written\n" if a.dry_run else "") + f"Install into {cdir} (CLI → {bdir})")
+    skipped = []
+    todo = []
+    for s_, d_ in pairs:
+        if not d_.exists():
+            state = "new"
+        elif filecmp.cmp(s_, d_, shallow=False):
+            state = "unchanged"
+        else:
+            state = "differs → " + ("overwrite (--force)" if a.force else "kept; rerun with --force to update")
+        print(f"  {state:<10} {d_}")
+        if state == "new" or (state.startswith("differs") and a.force):
+            todo.append((s_, d_))
+        elif state.startswith("differs"):
+            skipped.append(d_)
+    print(f"  settings.json: {added} hook group(s) to add, cleanupPeriodDays ≥ {ours.get('cleanupPeriodDays')}"
+          + (" (backup kept)" if target.exists() and (added or merged != current) else ""))
+    if not a.dry_run:
+        for s_, d_ in todo:
+            d_.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(s_, d_)
+        for f in list((fdir / "hooks").glob("*.sh")) + [bdir / "factory"]:
+            if f.exists():
+                f.chmod(0o755)
+        if merged != current:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                shutil.copy2(target, target.with_name(f"settings.json.bak.{datetime.now().strftime('%Y%m%d%H%M%S')}"))
+            jwrite(target, merged)
+    print("Dependencies:")
+    missing_required = False
+    for tool, required, what in DEPENDENCIES:
+        ok = shutil.which(tool) is not None
+        missing_required |= required and not ok
+        print(f"  {'✔' if ok else ('✘' if required else '–')} {tool:<12} {'' if ok else 'missing: ' + what}")
+    on_path = shutil.which("factory")
+    if not on_path or Path(on_path).resolve() != (bdir / "factory").resolve():
+        print(f"Put the CLI on PATH (the hooks also look there):\n  export PATH=\"{bdir}:$PATH\"")
+    if skipped:
+        print(f"{len(skipped)} file(s) differ from yours and were not changed; review them, then use --force.")
+    print("Restart Claude Code to load the hooks." if not a.dry_run else "")
+    return 1 if missing_required else 0
+
+
+def bind(tid, session, transcript=None):
+    if not session:
+        return
+    d = CTX.tmp / ".factory-sessions"
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / session
+    if f.exists() and f.read_text().strip() == tid:
+        return
+    f.write_text(tid)
+    t = Task(tid)
+    if t.exists():
+        with t.locked():
+            if session not in t.s["claude_sessions"]:
+                t.s["claude_sessions"].append(session)
+            t.emit("session_bound", {"claude_session": session, "transcript_path": transcript})
+            t.save()
+
+
+def bound_task(session):
+    f = CTX.tmp / ".factory-sessions" / (session or "-")
+    if f.exists():
+        tid = f.read_text().strip()
+        if tid != "?" and id_problem(tid) is None and Task(tid).exists():
+            return Task(tid)
+    return None
+
+
+def cmd_bind(a):
+    bind(a.task, a.session, a.transcript)
+    print(f"session {a.session} → {a.task}")
+
+
+# ───────────────────────── hooks ─────────────────────────
+
+def hook_meta(kind, payload):
+    meta = {"git_head": head_sha(), "transcript_path": payload.get("transcript_path"), "cwd": payload.get("cwd"),
+            "reason": payload.get("reason") or payload.get("source") or payload.get("trigger")}
+    if kind == "agent_edit":
+        meta.update(tool=payload.get("tool_name"), file=(payload.get("tool_input") or {}).get("file_path"))
+    return {k: v for k, v in meta.items() if v not in (None, "")}
+
+
+def global_session_log(kind, payload):
+    CTX.home.mkdir(parents=True, exist_ok=True)
+    line = {"type": kind, "ts": now(), "claude_session": payload.get("session_id"), "repo": str(CTX.root),
+            **hook_meta(kind, payload)}
+    with open(CTX.home / "sessions.jsonl", "a") as fh:
+        fh.write(json.dumps(line, ensure_ascii=False) + "\n")
+
+
+def log_to_task(kind, payload, extra=None):
+    t = bound_task(payload.get("session_id"))
+    if t is None:
+        if kind in ("session_start", "session_end"):
+            global_session_log(kind, payload)
+        return
+    prev = CTX.actor
+    CTX.actor = "hook"
+    try:
+        with t.locked():
+            t.emit(kind, {**hook_meta(kind, payload), **(extra or {})})
+            t.save()
+    finally:
+        CTX.actor = prev
+
+
+SLASH = re.compile(r"^\s*/?(factory-(?:approve|adjust|answer|rename|discard|plan|run|pr|status))\b(.*)$")
+
+
+def looks_like_id(word):
+    """`/factory-plan [TASK_ID] <request>`: the first word is an id only if it looks like one
+    (contains a digit, '-' or '_', or is all caps), not like the first word of a sentence."""
+    return (id_problem(word) is None and not word.startswith("http")
+            and (re.search(r"[\d_-]", word) is not None or (word.isupper() and len(word) > 1)))
+
+
+def hook_prompt(payload):
+    prompt = payload.get("prompt") or ""
+    first = prompt.strip().splitlines()[0] if prompt.strip() else ""
+    m = SLASH.match(first)
+    slash = None
+    if m:
+        slash, rest = m.group(1), m.group(2).strip()
+        try:
+            words = shlex.split(rest)
+        except ValueError:
+            words = rest.split()
+        tid = words[0] if words else None
+        tail = words[1:]
+        if slash == "factory-plan" and not (tid and looks_like_id(tid)):
+            tid = None
+            sid = payload.get("session_id")
+            if sid:   # the agent will pick the id; `factory init` claims this marker
+                d = CTX.tmp / ".factory-sessions"
+                d.mkdir(parents=True, exist_ok=True)
+                if not (d / sid).exists():
+                    (d / sid).write_text("?")
+        if tid and id_problem(tid) is None:
+            bind(tid, payload.get("session_id"), payload.get("transcript_path"))
+            if slash in ("factory-approve", "factory-adjust", "factory-answer", "factory-rename", "factory-discard"):
+                CTX.actor, CTX.via = "human", "hook"
+                CTX.prompt_sha = sha_bytes(prompt.encode())
+                try:
+                    if slash == "factory-approve":
+                        cmd_approve(argparse.Namespace(task=tid, target=tail[0] if tail else None))
+                    elif slash == "factory-adjust":
+                        cmd_adjust(argparse.Namespace(task=tid, note=" ".join(tail) or "(see chat)"))
+                    elif slash == "factory-rename":
+                        if not tail:
+                            raise FactoryError(f"usage: /factory-rename {tid} <NEW_ID>")
+                        cmd_rename(argparse.Namespace(task=tid, new=tail[0]))
+                    elif slash == "factory-discard":
+                        cmd_discard(argparse.Namespace(task=tid, reason=" ".join(tail) or None))
+                    else:
+                        if not tail:
+                            raise FactoryError(f"usage: /factory-answer {tid} [P0n] <your answer>")
+                        cmd_answer(argparse.Namespace(task=tid, text=" ".join(tail)))
+                except FactoryError as e:
+                    print(f"FACTORY: not recorded: {e}", file=sys.stderr)
+                    return 2
+                finally:
+                    CTX.actor, CTX.via, CTX.prompt_sha = None, None, None
+    log_to_task("user_prompt", payload, {"prompt_chars": len(prompt), "slash": slash})
+    return 0
+
+
+def hook_session_start(payload):
+    log_to_task("session_start", payload)
+    t = bound_task(payload.get("session_id"))
+    if t:
+        t.load()
+        tasks = [t]
+    else:
+        tasks = [x for x in all_tasks() if x.s["state"] != "done"]
+    if not tasks:
+        return 0
+    print("FACTORY: task(s) in flight in this working tree. Don't start unrelated work before resolving them.")
+    for x in tasks:
+        cur = x.s["current"]
+        na = next_action(x.s)
+        line = f"- {x.id} ({x.s['title']}) · {x.s['state']}"
+        if cur.get("phase"):
+            line += f" · {cur['phase']} {x.phase(cur['phase'])['state']}"
+        if cur.get("checkpoint"):
+            line += f" · last checkpoint: \"{cur['checkpoint']}\""
+        print(line + f" → next ({na['by']}): {na['command']}")
+    return 0
+
+
+def hook_stop(payload):
+    if payload.get("stop_hook_active"):
+        return 0
+    t = bound_task(payload.get("session_id"))
+    if t is None:
+        return 0
+    t.load()
+    if is_stale(t.s, int(os.environ.get("FACTORY_CHECKPOINT_MAX_AGE", "300"))):
+        print(f"FACTORY: {t.id} has no checkpoint from the last 5 minutes. Run: factory checkpoint {t.id} "
+              "\"<what you did> | next: <exact next action>\" before stopping.", file=sys.stderr)
+        return 2
+    return 0
+
+
+def cmd_hook(a):
+    raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        payload = {}
+    global CTX
+    if payload.get("cwd") and Path(payload["cwd"]).is_dir():
+        CTX = Ctx(payload["cwd"])
+    CTX.claude_session = payload.get("session_id") or CTX.claude_session
+    try:
+        if a.kind == "prompt":
+            return hook_prompt(payload)
+        if a.kind == "session-start":
+            return hook_session_start(payload)
+        if a.kind == "stop":
+            return hook_stop(payload)
+        if a.kind == "log":
+            log_to_task(a.type or "event", payload)
+            return 0
+    except FactoryError as e:   # hooks must never break the session
+        print(f"FACTORY hook: {e}", file=sys.stderr)
+    return 0
+
+
+# ───────────────────────── CLI ─────────────────────────
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="factory", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--version", action="version", version=VERSION)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def c(name, fn, *args, help=None):
+        p = sub.add_parser(name, help=help)
+        for x in args:
+            p.add_argument(*x[0], **x[1])
+        p.set_defaults(fn=fn)
+        return p
+
+    T = (["task"], {})
+    c("init", cmd_init, T, (["--title"], {}), (["--size"], {"choices": list(SIZES)}),
+      help=f"create a task (exit {EXIT_EXISTS} if it exists)")
+    c("intake", cmd_intake, T, (["--detail"], {"required": True}), (["--size"], {"required": True}),
+      (["--questions"], {"type": int, "default": 0}))
+    c("question-round", cmd_question_round, T, (["--asked"], {"type": int, "default": 0}),
+      (["--answers"], {"help": "JSON file: [{id, question, answer, decision?, default_used?}]"}))
+    c("clarified", cmd_clarified, T, (["--assumptions"], {"type": int, "default": 0}),
+      (["--rounds"], {"type": int}))
+    c("material", cmd_material, T, (["action"], {"choices": ["add", "list"]}), (["source"], {"nargs": "?"}),
+      (["--kind"], {"default": "other"}), (["--file"], {}), (["--title"], {}),
+      help="register an input material (issue, PRD, screenshot…) in tmp/<ID>/inputs/")
+    c("plan-written", cmd_plan_written, T)
+    c("report", cmd_report, T, (["kind"], {"choices": ["plan", "run", "pr"]}), (["--file"], {"required": True}))
+    c("plan-reviewed", cmd_plan_reviewed, T, (["--verdict"], {"required": True, "choices": list(VERDICT_RANK)}))
+    c("import", cmd_import, T, (["file"], {}), (["--title"], {}), (["--size"], {"choices": list(SIZES)}),
+      (["--skip-review"], {"action": "store_true"}), help="start from a ready-made plan")
+    c("adopt", cmd_adopt, T, (["--range"], {"required": True}), (["--title"], {}),
+      help="wrap existing commits as a done task (PR-only)")
+    c("approve", cmd_approve, T, (["target"], {"nargs": "?"}), help="HUMAN: approve plan / milestone")
+    c("adjust", cmd_adjust, T, (["note"], {}), help="HUMAN: send the plan back")
+    c("answer", cmd_answer, T, (["text"], {}), help="HUMAN: answer a block ([P0n] text)")
+    c("rename", cmd_rename, T, (["new"], {}), help="HUMAN: rename a task that has no commits yet")
+    c("discard", cmd_discard, T, (["--reason"], {}), help="HUMAN: move a task to the archive as discarded")
+    c("resume", cmd_resume, T)
+    c("start-phase", cmd_start_phase, T, (["phase"], {}), (["--force-shared-tree"], {"action": "store_true"}))
+    c("step", cmd_step, T, (["to"], {}))
+    c("commit", cmd_commit, T, (["-m", "--message"], {"required": True}))
+    c("checkpoint", cmd_checkpoint, T, (["text"], {}))
+    c("checkpoint-stale", cmd_checkpoint_stale, (["task"], {"nargs": "?"}),
+      (["--max-age"], {"type": int, "default": 300}), (["--quiet"], {"action": "store_true"}))
+    c("decide", cmd_decide, T, (["text"], {}))
+    c("block", cmd_block, T, (["question"], {}), (["--reason"], {"required": True}), (["--phase"], {}))
+    c("gates", cmd_gates, T)
+    c("rules-check", cmd_rules_check)
+    c("finish", cmd_finish, T)
+    c("feedback", cmd_feedback, T, (["comment"], {"nargs": "?", "default": ""}),
+      (["--plan"], {"type": int}), (["--impl"], {"type": int}))
+    c("pr-opened", cmd_pr_opened, T, (["url"], {}), (["--partial"], {"action": "store_true"}))
+    c("archive", cmd_archive, T)
+    c("status", cmd_status, (["task"], {"nargs": "?"}), (["--json"], {"action": "store_true"}),
+      (["--all"], {"action": "store_true"}),
+      (["--mermaid"], {"action": "store_true"}), (["--active"], {"action": "store_true"}),
+      (["--short"], {"action": "store_true"}))
+    c("metrics", cmd_metrics, (["--since-days"], {"type": int}), (["--json"], {"action": "store_true"}))
+    c("verify", cmd_verify, T)
+    c("move", cmd_move, T, (["path"], {}), help="move the task folder to another working tree you created")
+    c("watch", cmd_watch, T, (["--json"], {"action": "store_true"}), (["--from-start"], {"action": "store_true"}),
+      (["--timeout"], {"type": float}), help="print new events as they happen")
+    c("install", cmd_install, (["--dry-run"], {"action": "store_true"}), (["--claude-dir"], {}),
+      (["--bin-dir"], {}), (["--force"], {"action": "store_true"}),
+      help="copy commands, agents, templates, hooks and the CLI into ~/.claude and check dependencies")
+    c("bind", cmd_bind, T, (["--session"], {"required": True}), (["--transcript"], {}))
+    c("hook", cmd_hook, (["kind"], {"choices": ["prompt", "session-start", "stop", "log"]}),
+      (["type"], {"nargs": "?"}), help="entry point for Claude Code hooks (stdin: hook JSON)")
+
+    a = ap.parse_args(argv)
+    try:
+        rc = a.fn(a)
+        return rc if isinstance(rc, int) else 0
+    except FactoryError as e:
+        print(f"factory: {e}", file=sys.stderr)
+        return e.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

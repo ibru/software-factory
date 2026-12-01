@@ -1,0 +1,20 @@
+# macOS
+.DS_Store
+
+# Python bytecode (created when the dashboard or the CLI tests run)
+__pycache__/
+*.pyc
+
+# Factory task folders and scratch files
+tmp/
+*.tmp
+*.log
+
+# Local environments and editor settings
+.venv/
+.idea/
+.vscode/
+
+# Dashboard demo output, if generated inside the repo (make_demo.py)
+.transcripts/
+.factory-demo

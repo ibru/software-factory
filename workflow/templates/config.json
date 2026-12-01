@@ -1,0 +1,21 @@
+{
+  "_comment": "\u2192 <repo>/.factory/config.json. Gate commands per repo. secrets/sast/deps can't be removed; sast/deps may be 'if_missing: skip' (shown as skipped), secrets never.",
+  "gates": {
+    "tests": {
+      "cmd": "pytest -q"
+    },
+    "lint": {
+      "cmd": "ruff check ."
+    },
+    "sast": {
+      "if_missing": "skip"
+    },
+    "deps": {
+      "if_missing": "skip"
+    }
+  },
+  "hidden_invariants": {
+    "cmd": "pytest -q .factory/invariants"
+  },
+  "milestone_pause": true
+}

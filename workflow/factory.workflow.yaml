@@ -1,0 +1,161 @@
+# The factory protocol in one readable file. `bin/factory` implements it (it does not parse this file;
+# tests/test_factory.py checks the behaviour). The CLI is the only writer of state.json / events.jsonl /
+# results/ and refuses any transition not listed here.
+version: 3
+
+storage:
+  task_dir: "tmp/<TASK_ID>/"              # same convention as today's tmp/PRD-P03-S1 folders (gitignored)
+  results: "tmp/<TASK_ID>/results/<NNN>-<kind>.json"  # structured output of every command (data-contract.md)
+  session_binding: "tmp/.factory-sessions/<claude_session_id>"  # which task each Claude Code session works on
+  tree_lock: "tmp/.factory-lock"          # the one task implementing in this working tree
+  index: "~/.factory/index.jsonl"         # one line per task change across repos (dashboards find tasks here)
+  sessions_outside_tasks: "~/.factory/sessions.jsonl"
+  archive: "~/.factory/archive/<repo>/<TASK_ID>/"
+  project_config: ".factory/config.json"  # per-repo gates + hidden invariants (templates/config.json)
+  contract: "data-contract.md"            # state.json, events.jsonl, results/*.json are a versioned, read-only API
+
+humans:                                    # typed in the chat; the UserPromptSubmit hook records them
+  "/factory-approve <TASK> [M2|all-milestones]": "approve the plan (refused if 🔴), or let an L task enter a milestone"
+  "/factory-adjust <TASK> <note>":               "send the plan back to drafting"
+  "/factory-answer <TASK> [P0n] <answer>":        "answer a blocked phase; it resumes the step it was blocked in"
+  "/factory-rename <OLD> <NEW>":                  "rename a task that has no commits yet (history kept)"
+  "/factory-discard <TASK> [reason]":             "move a task to the archive as discarded; never deleted"
+  why_a_hook: "The hook sees the user's own typed prompt, which the agent can't produce. The CLI refuses these
+               commands from the agent (no TTY), and the guard hook denies them in the agent's shell.
+               Alternative: `! factory approve <TASK>` or a separate terminal (TTY, asks to type the task id)."
+
+entry_points:                              # every part of the cycle can be used on its own
+  full:           "/factory-plan → /factory-approve → /factory-run … → (optional) /factory-pr"
+  plan_only:      "/factory-plan, stop at the brief"
+  plan_existing:  "factory import <TASK> <file>            # review an existing plan, then the human gate"
+  run_existing:   "factory import <TASK> <file> --skip-review → /factory-approve → /factory-run"
+  pr_only:        "factory adopt <TASK> --range <base>..<head> → /factory-pr"
+  any_old_task:   "tasks stay in tmp/ (or the archive): /factory-status, /factory-pr, /factory-retro work on them later"
+
+rules:                                     # read by /factory-plan, /factory-run and both reviewers
+  sources: ["AGENTS.md", "ai-rules/*.md"]
+  severities:
+    strict:  "Never violated silently. Violating needs `factory block --reason rule` → human answers → recorded"
+    default: "May deviate; the agent records why with `factory decide`; listed in the brief / summary"
+  machine_checks: "A rule with a `check:` line becomes part of the `rules` gate (factory rules-check)"
+
+intake:
+  detail:
+    detailed: "All Definition-of-Ready items given or inferable from code → no questions, assumptions listed"
+    partial:  "Some items missing → one targeted round of questions, each with a recommended default"
+    vague:    "Goal or scope unclear → framing round + 2–3 scope options, then a detail round"
+  definition_of_ready: [goal, actors, behaviour, edge_cases, data_touched, ui, non_functional, constraints, out_of_scope, acceptance]
+  max_question_rounds: 3
+  size:
+    S: {phases: 1,      plan_review_rounds: 1, code_review_rounds: 1}
+    M: {phases: "2-6",  plan_review_rounds: 2, code_review_rounds: 2}
+    L: {phases: "7+",   plan_review_rounds: 2, code_review_rounds: 2, milestones: true}
+
+brief_verdict:                             # enforced by `factory report … plan`: a verdict may be stricter, never softer
+  red:    ["a blocking open question", "a strict-rule conflict"]                       # approval refused
+  yellow: ["an assumption that changes behaviour", "a security flag above info", "a proposed rule deviation",
+           "a rejected review finding worth a look", "an imported plan without factory review",
+           "the plan relies on a material marked insufficient", "the plan departs from a material"]
+  green:  "none of the above"
+  also_checked: ["every registered material is listed in the brief", "plan reviewers are taken from the files
+                 (claude2 instead of codex → 'Codex unavailable')"]
+
+task_ids: "given by the user or derived by the agent; the CLI validates: [A-Za-z0-9._-], no '/', not starting
+           with '.', ≤ 64, not 'retro'. `factory init` on an existing id exits 3; the agent checks
+           `factory status <ID> --json` first (exists: false|true)."
+
+materials: "factory material <ID> add <path|url> --kind <k> [--file <saved copy>] → tmp/<ID>/inputs/<n>-<slug>,
+            MAT-n with sha256 in state.json; only while planning"
+
+task:
+  states: [intake, clarifying, drafting, in_review, awaiting_approval, approved, implementing, done]
+  transitions:
+    - {from: intake,            to: clarifying,        by: agent, cmd: "factory intake --detail <d> --size <s> --questions <n>"}
+    - {from: intake,            to: drafting,          by: agent, cmd: "factory intake --detail detailed --questions 0"}
+    - {from: clarifying,        to: clarifying,        by: agent, cmd: "factory question-round --asked <n>", guard: [rounds < 3]}
+    - {from: clarifying,        to: drafting,          by: agent, cmd: "factory clarified --assumptions <n>"}
+    - {from: drafting,          to: in_review,         by: agent, cmd: "factory plan-written", records: [phases parsed from plan.md]}
+    - {from: [intake, drafting], to: in_review,        by: agent, cmd: "factory import <file>"}
+    - {from: [intake, drafting], to: awaiting_approval, by: agent, cmd: "factory import <file> --skip-review", records: [🟡 brief]}
+    - {from: in_review,         to: awaiting_approval, by: agent, cmd: "factory plan-reviewed --verdict <v>",
+       guard: [plan_review_rounds >= size.plan_review_rounds, plan brief reported, verdict matches brief]}
+    - {from: [awaiting_approval, approved], to: drafting, by: human, cmd: "/factory-adjust",
+       records: [cleared approval, if any]}
+    - {from: awaiting_approval, to: approved,          by: human, cmd: "/factory-approve",
+       guard: [verdict != red], records: [approver, approved_plan_sha256, plan_lines_edited_after_review, prompt_sha256]}
+    - {from: approved,          to: implementing,      by: agent, cmd: "factory start-phase <P>"}
+    - {from: implementing,      to: done,              by: agent, cmd: "factory finish",
+       guard: [all_phases_done, summary.md exists], records: [finish_sha], releases: tree_lock}
+    - {from: intake,            to: done,              by: agent, cmd: "factory adopt --range <a>..<b>", records: [commits]}
+
+phase:
+  states: [pending, building, review_r1, fixing, review_r2, gates, done, blocked]
+  transitions:
+    - {from: pending,   to: building,  cmd: "factory start-phase",
+       guard: [task approved, plan sha matches approval, deps done, milestone approved (L), no other phase active,
+               no other task implementing in this working tree]}
+    - {from: building,  to: review_r1, guard: [implementation-notes.md, ≥1 commit with Factory-Phase trailer, checkpoint]}
+    - {from: review_r1, to: fixing,    guard: ["two *_review_round1.md + combined_review_round1.md"]}
+    - {from: fixing,    to: review_r2, guard: [size M/L, checkpoint]}
+    - {from: fixing,    to: gates,     guard: [size S, or round-2 reviews already exist]}
+    - {from: review_r2, to: gates,     guard: ["two *_review_round2.md + combined_review_round2.md"]}
+    - {from: gates,     to: done,      guard: [gates.json all green, ran at current HEAD, tree was clean]}
+    - {from: gates,     to: fixing}
+    - {from: active,    to: blocked,   cmd: "factory block --reason <r>", guard: [reason in stop_conditions]}
+    - {from: gates,     to: blocked,   by: cli, when: "third red gate run (gate-unfixable)"}
+    - {from: blocked,   to: "<state it was blocked in>", by: human, cmd: "/factory-answer"}
+
+session:
+  naming: "P{phase:02d}-S{n}"             # new n on every `factory resume` of an in-progress phase
+  binding: "the hook binds a Claude Code session to a task when the user types /factory-<cmd> <TASK>"
+  checkpoint_required_at: [after every commit, before review steps, before stopping (Stop hook)]
+
+commits:
+  granularity: "one commit per coherent step, at least one per phase"
+  staging: "`factory commit` commits only what the agent staged (never stages for it; refuses tmp/). The user's
+            own uncommitted work stays out; for a file both changed, the agent stages its hunks only."
+  plain_git_commit: "allowed: checkpoint / step / finish record unknown commits in the phase range as
+                     {via: git, trailers: true|false, author_kind: unknown}; history is never rewritten"
+  dirty_tree: "start-phase stores a baseline of the user's uncommitted files (P0n-S1/baseline.json); gates fail
+               only on changes beyond it and list the user's files as preexisting_dirty"
+  open_criticals: "the step to gates is refused while the last combined review has a `- [ ] C-…` line"
+  message: "<TASK_ID> <P0n>: <summary>"
+  trailers: ["Factory-Task: <TASK_ID>", "Factory-Phase: <P0n>", "Factory-Session: <P0n-Sm>"]
+  never: [push, open PRs, approve, merge]
+
+parallel:
+  planning: "any number of tasks in one working tree"
+  implementing: "one task per working tree. The user creates another working tree (git worktree add …, on a
+                 branch they choose); `factory move <TASK> <path>` moves the task folder there
+                 (tmp/<TASK>.moved points to it). The factory never creates or switches branches."
+  sessions: "each Claude Code session is bound to its own task; Stop / SessionStart hooks only look at that task"
+
+stop_conditions:
+  business-rule:  "The change would alter behaviour the plan or an invariant fixes"
+  rule:           "A strict rule from AGENTS.md / ai-rules would be violated"
+  security:       "Auth, crypto, secrets, permissions, PII, network exposure, production config"
+  ambiguity:      "Two reasonable readings of the plan lead to different user-visible behaviour"
+  plan-deviation: "More than one file or one public interface outside the phase's change list"
+  gate-unfixable: "Gates red three times (the CLI blocks automatically)"
+
+gates:                                     # defaults; .factory/config.json may change commands, not remove these
+  tests:    {cmd: "make test"}
+  lint:     {cmd: "make lint"}
+  secrets:  {cmd: "gitleaks detect --no-banner --redact", mandatory: true, skip_if_missing: never}
+  sast:     {cmd: "semgrep scan --config p/default --error --metrics=off", mandatory: true, skip_if_missing: "only if configured; shown as skipped"}
+  deps:     {cmd: "osv-scanner scan --recursive .", mandatory: true, skip_if_missing: "only if configured; shown as skipped"}
+  rules:    {cmd: "every `check:` line in ai-rules/*.md", added_when: "any check exists"}
+  hidden_invariants: {cmd: "from .factory/config.json", note: "output never stored; the guard denies agent reads"}
+# The same gates should run in CI as required checks: local results are evidence, CI is enforcement.
+
+events:                                    # tmp/<TASK_ID>/events.jsonl, append-only, hash-chained (factory verify)
+  from_cli:   [init, intake, question_round, clarified, plan_written, import, adopt, result, plan_reviewed,
+               plan_review_skipped, adjust, approve, milestone_ok, start_phase, resume, step, commit, checkpoint,
+               decide, block, unblock, gate_result, finish, feedback, pr_opened, archive, move, rename,
+               discard, material, shared_tree_override, session_bound]
+  from_hooks: [session_start, session_end, compact, user_prompt, agent_edit]
+  not_logged: "Prompt and response text: it stays in the Claude Code transcript (linked by session id)."
+
+install: "factory install [--dry-run] [--claude-dir DIR]: commands → ~/.claude/commands, agents → ~/.claude/agents,
+          templates + hooks + CLI + this file + data-contract.md → ~/.claude/factory/, hook settings merged
+          (backup kept), dependencies checked (python3, git, jq required; codex, gitleaks, semgrep, osv-scanner)"

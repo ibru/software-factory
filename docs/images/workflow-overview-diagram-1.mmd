@@ -1,0 +1,17 @@
+flowchart TD
+    R["Request + materials<br/>(text, issue URLs, PRD/SDD, screenshots)"] --> P["/factory-plan [TASK]"]
+    P -- "questions (0–3 rounds)" --> U1(("👤 answers"))
+    U1 --> P
+    P --> B{{"Plan brief<br/>🟢 / 🟡 / 🔴"}}
+    B -- "change something" --> ADJ["👤 /factory-adjust"] --> P
+    B -- "👤 /factory-approve" --> RUN["/factory-run TASK"]
+    RUN -- "session ends / dies" --> RUN
+    RUN -- "blocked" --> UB["👤 /factory-answer"] --> RUN
+    RUN -- "L: milestone pause" --> MS(("👤 tries the app")) --> RUN
+    RUN -- "all phases done" --> D["done:<br/>commits + summary.md<br/>+ 1–5 ratings"]
+    D -. optional .-> PR["/factory-pr TASK"]
+    D -. or .-> SELF["👤 push / merge yourself"]
+    PR --> AR["factory archive"]
+    ST["/factory-status"] -. any time .- RUN
+    RE["/factory-retro"] -. now and then, over many tasks .- AR
+    H["Global hooks<br/>(every session)"] -. "link session, resume pointer,<br/>checkpoint, guard, log" .- RUN

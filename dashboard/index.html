@@ -1,0 +1,628 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Software Factory · Dashboard</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f6f6f4; --surface: #ffffff; --surface-2: #f1f1ee; --line: #e4e4e0; --grid: #ececea;
+  --ink: #191919; --ink-2: #5f5f5c; --ink-3: #8a8a86;
+  --you: #f47230; --agent: #257de0; --hook: #00b894;
+  --good: #0aac23; --warn: #fbb315; --serious: #f18a59; --crit: #dc3c3d; --skip: #b9b9b4;
+  --good-ink: #0a7a1b; --crit-ink: #b42828; --warn-ink: #8a5a00;
+  --accent-soft: #eaf2fd; --you-soft: #fff1e9;
+  --plan: #257de0; --impl: #00b894; --after: #6a4ce2;
+  --radius: 10px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme=light]) {
+    color-scheme: dark;
+    --page: #0f0f0f; --surface: #191919; --surface-2: #222222; --line: #2e2e2e; --grid: #2a2a2a;
+    --ink: #efefef; --ink-2: #a8a8a8; --ink-3: #7c7c7c;
+    --you: #e76624; --agent: #338ced; --hook: #00a888;
+    --skip: #555555; --good-ink: #3fcf55; --crit-ink: #ff7a7a; --warn-ink: #f5c04a;
+    --accent-soft: #16273d; --you-soft: #33200f;
+    --plan: #338ced; --impl: #00a888; --after: #9887ef;
+  }
+}
+:root[data-theme=dark] {
+  color-scheme: dark;
+  --page: #0f0f0f; --surface: #191919; --surface-2: #222222; --line: #2e2e2e; --grid: #2a2a2a;
+  --ink: #efefef; --ink-2: #a8a8a8; --ink-3: #7c7c7c;
+  --you: #e76624; --agent: #338ced; --hook: #00a888;
+  --skip: #555555; --good-ink: #3fcf55; --crit-ink: #ff7a7a; --warn-ink: #f5c04a;
+  --accent-soft: #16273d; --you-soft: #33200f;
+  --plan: #338ced; --impl: #00a888; --after: #9887ef;
+}
+[hidden] { display: none !important; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink);
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+header { position: sticky; top: 0; z-index: 5; background: color-mix(in srgb, var(--page) 88%, transparent);
+  backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
+.bar { max-width: 1280px; margin: 0 auto; padding: 12px 24px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.brand { font-weight: 650; letter-spacing: -.01em; margin-right: auto; }
+.brand small { color: var(--ink-3); font-weight: 500; margin-left: 6px; }
+select, input, button { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line);
+  border-radius: 8px; padding: 6px 10px; }
+input { width: 300px; }
+button { cursor: pointer; }
+button:hover { background: var(--surface-2); }
+.live { display: inline-flex; gap: 6px; align-items: center; color: var(--ink-2); font-size: 13px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--skip); display: inline-block; }
+.live.on .dot { background: var(--good); box-shadow: 0 0 0 3px color-mix(in srgb, var(--good) 25%, transparent); }
+main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 60px; }
+h1 { font-size: 22px; margin: 0; letter-spacing: -.015em; }
+h2 { font-size: 15px; margin: 0 0 12px; letter-spacing: -.005em; }
+.sub { color: var(--ink-2); font-size: 13px; }
+.mono { font-family: var(--mono); font-size: 12.5px; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.chip { display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--line); background: var(--surface);
+  border-radius: 999px; padding: 2px 9px; font-size: 12px; color: var(--ink-2); white-space: nowrap; }
+.chip.ok::before { content: "✓"; color: var(--good-ink); font-weight: 700; }
+.chip.no::before { content: "–"; color: var(--ink-3); }
+.card, #detail { scroll-margin-top: 72px; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px; }
+.grid { display: grid; gap: 14px; }
+.kpis { grid-template-columns: repeat(4, 1fr); margin: 18px 0; }
+.kpi .label { color: var(--ink-2); font-size: 12.5px; }
+.kpi .value { font-size: 28px; font-weight: 650; letter-spacing: -.02em; margin: 4px 0 2px; font-variant-numeric: tabular-nums; }
+.kpi .value small { font-size: 15px; color: var(--ink-3); font-weight: 500; }
+.kpi .note { color: var(--ink-3); font-size: 12px; }
+.charts { grid-template-columns: 1.6fr 1fr; }
+.charts3 { grid-template-columns: 1fr 1fr 1fr; margin-top: 14px; }
+@media (max-width: 960px) { .charts, .charts3 { grid-template-columns: 1fr; } .kpis { grid-template-columns: repeat(2, 1fr); } input { width: 200px; } }
+.legend { display: flex; gap: 14px; font-size: 12px; color: var(--ink-2); margin: -4px 0 8px; flex-wrap: wrap; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+svg text { fill: var(--ink-2); font-size: 11px; font-family: inherit; }
+.needs { border-color: color-mix(in srgb, var(--you) 45%, var(--line)); background: var(--you-soft); margin-top: 18px; }
+.needs h2 { display: flex; gap: 8px; align-items: center; }
+.needs ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.needs li { display: grid; grid-template-columns: 110px 1fr auto; gap: 12px; align-items: baseline; cursor: pointer; }
+.needs li:hover .cmd { text-decoration: underline; }
+.cmd { font-family: var(--mono); font-size: 12.5px; background: var(--surface); border: 1px solid var(--line);
+  border-radius: 6px; padding: 1px 7px; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th { text-align: left; color: var(--ink-3); font-weight: 550; font-size: 12px; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+td { padding: 9px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+tbody tr { cursor: pointer; }
+tbody tr:hover { background: var(--surface-2); }
+tbody tr.sel { background: var(--accent-soft); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.title { font-weight: 550; }
+.state { font-size: 12px; padding: 2px 8px; border-radius: 6px; background: var(--surface-2); color: var(--ink-2); white-space: nowrap; }
+.state.done { color: var(--good-ink); }
+.state.human { color: var(--warn-ink); background: color-mix(in srgb, var(--warn) 18%, var(--surface)); }
+.state.blocked { color: var(--crit-ink); background: color-mix(in srgb, var(--crit) 14%, var(--surface)); }
+.pips { display: inline-flex; gap: 2px; }
+.pip { width: 9px; height: 9px; border-radius: 2px; background: var(--grid); }
+.pip.done { background: var(--good); } .pip.active { background: var(--agent); } .pip.blocked { background: var(--crit); }
+.muted { color: var(--ink-3); }
+.warnline { color: var(--crit-ink); }
+#detail { margin-top: 14px; }
+.detail-head { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+.brief { background: var(--surface-2); border-radius: 8px; padding: 12px 14px; margin: 12px 0; }
+.brief .headline { font-weight: 600; margin-bottom: 4px; }
+.phases { display: flex; gap: 6px; flex-wrap: wrap; margin: 12px 0; }
+.phase { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 12px; min-width: 120px; background: var(--surface); }
+.phase b { display: block; font-size: 12.5px; }
+.phase.done { border-color: color-mix(in srgb, var(--good) 50%, var(--line)); }
+.phase.blocked { border-color: var(--crit); }
+.phase.active { border-color: var(--agent); }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px 18px; margin: 12px 0 4px; }
+.stat { display: flex; justify-content: space-between; border-bottom: 1px dashed var(--line); padding: 4px 0; font-size: 13px; }
+.stat span:first-child { color: var(--ink-2); }
+.stat span:last-child { text-align: right; font-variant-numeric: tabular-nums; font-weight: 550; }
+.two { display: grid; grid-template-columns: 1.4fr 1fr; gap: 16px; margin-top: 14px; }
+@media (max-width: 960px) { .two { grid-template-columns: 1fr; } }
+.timeline { max-height: 520px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+.ev { display: grid; grid-template-columns: 52px 22px 1fr; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.ev:last-child { border-bottom: 0; }
+.ev .t { color: var(--ink-3); font-variant-numeric: tabular-nums; font-size: 12px; }
+.ev.human { background: var(--you-soft); }
+.ev .meta { color: var(--ink-3); font-size: 12px; }
+.day { position: sticky; top: 0; background: var(--surface-2); padding: 4px 10px; font-size: 12px; font-weight: 600; color: var(--ink-2); border-bottom: 1px solid var(--line); }
+.files a { display: block; padding: 4px 0; color: var(--agent); text-decoration: none; font-family: var(--mono); font-size: 12.5px; cursor: pointer; }
+.files a:hover { text-decoration: underline; }
+pre.file { white-space: pre-wrap; word-break: break-word; background: var(--surface-2); border-radius: 8px; padding: 12px; max-height: 420px; overflow: auto; font-size: 12.5px; margin: 8px 0 0; }
+.tip { position: fixed; pointer-events: none; z-index: 20; background: var(--ink); color: var(--page); font-size: 12px; padding: 6px 9px; border-radius: 6px; max-width: 280px; opacity: 0; transition: opacity .08s; }
+.empty { text-align: center; padding: 60px 20px; color: var(--ink-2); }
+.error { color: var(--crit-ink); }
+label.toggle { font-size: 12px; color: var(--ink-2); display: inline-flex; gap: 5px; align-items: center; }
+label.toggle input { width: auto; }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div class="brand">Software Factory <small>dashboard · read-only</small></div>
+    <select id="projects" title="Projects the factory has seen (from ~/.factory)"></select>
+    <input id="path" placeholder="…or paste a project folder path" spellcheck="false">
+    <button id="load">Open</button>
+    <span class="live on" id="live" title="Re-reads the files every 5 seconds"><span class="dot"></span><span>Live</span></span>
+    <button id="liveBtn">Pause</button>
+  </div>
+</header>
+<main id="main"><div class="empty">Loading projects…</div></main>
+<div class="tip" id="tip"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const theme = new URLSearchParams(location.search).get("theme");   // ?theme=dark|light overrides the OS setting
+if (theme) document.documentElement.dataset.theme = theme;
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const state = { project: null, data: null, task: null, detail: null, live: true, showMeta: false, file: null };
+
+const STATE_LABEL = { intake: "Intake", clarifying: "Clarifying", drafting: "Drafting plan", in_review: "Plan in review",
+  awaiting_approval: "Awaiting approval", approved: "Approved", implementing: "Implementing", done: "Done", discarded: "Discarded" };
+const STAGES = ["clarifying", "drafting", "in_review", "awaiting_approval", "approved", "implementing", "done"];
+const VERDICT = { green: "🟢", yellow: "🟡", red: "🔴" };
+const BLOCK_LABEL = { "business-rule": "Business rule", rule: "Strict rule", security: "Security", ambiguity: "Ambiguity",
+  "plan-deviation": "Plan deviation", "gate-unfixable": "Gates red 3×" };
+
+// ───── time helpers ─────
+const D = s => s ? new Date(s) : null;
+function ago(s) {
+  if (!s) return "–";
+  const m = (Date.now() - D(s)) / 60000;
+  if (m < 1) return "just now"; if (m < 60) return `${Math.round(m)} min ago`;
+  if (m < 60 * 24) return `${Math.round(m / 60)} h ago`; return `${Math.round(m / 1440)} d ago`;
+}
+function dur(h) {
+  if (h == null) return "–";
+  if (h < 1) return `${Math.round(h * 60)} min`; if (h < 48) return `${(Math.round(h * 10) / 10)} h`;
+  return `${Math.round(h / 24)} d`;
+}
+const hm = s => D(s).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+const dayLabel = s => D(s).toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" });
+
+// ───── tooltip ─────
+const tip = $("#tip");
+document.addEventListener("mousemove", e => {
+  const t = e.target.closest("[data-tip]");
+  if (!t) { tip.style.opacity = 0; return; }
+  tip.innerHTML = t.dataset.tip; tip.style.opacity = 1;
+  const x = Math.min(e.clientX + 14, innerWidth - tip.offsetWidth - 8);
+  tip.style.left = x + "px"; tip.style.top = (e.clientY + 14) + "px";
+});
+
+// ───── data ─────
+async function api(path) {
+  const r = await fetch(path);
+  if (!r.ok && r.headers.get("content-type")?.includes("text/plain")) return null;
+  return r.headers.get("content-type")?.includes("json") ? r.json() : r.text();
+}
+
+async function loadProjects() {
+  const list = await api("/api/projects");
+  const sel = $("#projects");
+  sel.innerHTML = `<option value="">Choose a project…</option>` + list.map(p =>
+    `<option value="${esc(p.path)}">${esc(p.name)} · ${p.tasks} task${p.tasks === 1 ? "" : "s"}${p.exists ? "" : " (missing)"}</option>`).join("");
+  const q = new URLSearchParams(location.search);
+  const remembered = q.get("project") || localStorage.getItem("factory.project");
+  const pick = (remembered && (list.find(p => p.path === remembered) || { path: remembered })) || list.find(p => p.tasks > 0) || list[0];
+  if (pick) { sel.value = pick.path; await open(pick.path); if (q.get("task")) openTask(q.get("task")); }
+  else $("#main").innerHTML = `<div class="empty">No projects yet. Paste a project folder above, or run a /factory-plan first.</div>`;
+}
+
+async function open(path) {
+  state.project = path; state.task = null; state.detail = null; state.file = null;
+  localStorage.setItem("factory.project", path);
+  $("#path").value = "";
+  await refresh(true);
+}
+
+async function refresh(full) {
+  if (!state.project) return;
+  const d = await api("/api/project?path=" + encodeURIComponent(state.project));
+  if (d.error) { $("#main").innerHTML = `<div class="empty error">${esc(d.error)}</div>`; return; }
+  const sig = JSON.stringify(d.tasks.map(t => [t.task_id, t.events, t.updated]));
+  if (!full && sig === state.sig) return;                 // nothing new: keep scroll position and open panels
+  state.sig = sig; state.data = d;
+  if (state.task) state.detail = await api(`/api/task?path=${encodeURIComponent(state.project)}&id=${encodeURIComponent(state.task)}`);
+  render();
+}
+
+// ───── render ─────
+function render() {
+  const d = state.data, s = d.summary;
+  const humanTasks = d.tasks.filter(t => t.next.by === "human" && !["done", "discarded"].includes(t.state));
+  $("#main").innerHTML = `
+    <div class="row" style="justify-content:space-between" data-section="header">
+      <div>
+        <h1>${esc(d.name)}</h1>
+        <div class="sub ${d.demo ? "" : "mono"}">${d.demo ? "Synthetic demo project · generated by <span class=mono>dashboard/make_demo.py</span>" : `${esc(d.path)} · ${esc(d.branch || "no git")} @ ${esc(d.head || "–")}`}</div>
+      </div>
+      <div class="row">
+        <span class="chip ${d.setup.agents_md ? "ok" : "no"}">AGENTS.md</span>
+        <span class="chip ${d.setup.config ? "ok" : "no"}" title="${esc(d.setup.gates.join(", "))}">.factory/config.json</span>
+        <span class="chip ${d.setup.ai_rules ? "ok" : "no"}">ai-rules ${d.setup.ai_rules || ""}</span>
+        ${s.chain_broken.length ? `<span class="chip warnline" title="${esc(s.chain_broken.join(", "))}">⚠ audit chain broken</span>`
+          : d.tasks.length ? `<span class="chip ok" title="Every events.jsonl hash chain verifies">audit trail intact</span>` : ""}
+      </div>
+    </div>
+    ${d.tasks.length ? "" : `<div class="card empty" style="margin-top:18px">No factory tasks in <span class="mono">tmp/</span> yet. Start one in Claude Code with <span class="cmd">/factory-plan</span>.</div>`}
+    ${humanTasks.length ? needsYou(humanTasks) : ""}
+    ${d.tasks.length ? kpis(s) + charts(d) + taskTable(d.tasks) : ""}
+    <div id="detail" data-section="detail">${state.detail ? detail(state.detail) : ""}</div>
+    ${sessionsNote(d)}
+  `;
+  bind();
+  loadProjectUsage();
+  const only = new URLSearchParams(location.search).get("only");   // e.g. ?only=header,kpis for a focused view
+  if (only) document.querySelectorAll("[data-section]").forEach(el => el.hidden = !only.split(",").includes(el.dataset.section));
+  if (location.hash && !state.jumped) { state.jumped = true; document.querySelector(location.hash)?.scrollIntoView(); }
+}
+
+function needsYou(ts) {
+  return `<div class="card needs" data-section="needs"><h2>⏳ Waiting on you <span class="sub">(${ts.length})</span></h2><ul>${ts.map(t => `
+    <li data-task="${esc(t.dir)}"><b class="mono">${esc(t.task_id)}</b>
+      <span>${esc(t.title || "")}${t.next.why ? `<br><span class="sub">${esc(t.next.why)}</span>` : ""}</span>
+      <span class="row"><span class="cmd">${esc(t.next.text)}</span><span class="sub">${t.waiting_since ? "since " + ago(t.waiting_since) : ""}</span></span>
+    </li>`).join("")}</ul></div>`;
+}
+
+function kpi(label, value, note, tipText) {
+  return `<div class="card kpi"${tipText ? ` data-tip="${esc(tipText)}"` : ""}><div class="label">${label}</div><div class="value">${value}</div><div class="note">${note}</div></div>`;
+}
+const pct = (a, b) => b ? Math.round(100 * a / b) + "%" : "–";
+const usd = v => v == null ? "–" : v >= 100 ? "$" + Math.round(v).toLocaleString() : "$" + v.toFixed(2);
+function tok(n) {
+  if (n == null) return "–";
+  if (n >= 1e9) return (n / 1e9).toFixed(1) + "B"; if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+  if (n >= 1e3) return Math.round(n / 1e3) + "k"; return String(Math.round(n));
+}
+const AGENT_LABEL = { main: "Main agent", "factory-claude-reviewer": "Claude reviewer", "factory-codex-reviewer": "Codex runner (Claude side)" };
+const PRICE_NOTE = "At Anthropic API list prices, from Claude Code transcripts. On a subscription this is the API-equivalent cost, not a bill. Codex's own tokens are not included.";
+
+function kpis(s) {
+  const open = s.tasks - (s.by_state.done || 0) - (s.by_state.discarded || 0);
+  const blocks = Object.values(s.blocks).reduce((a, b) => a + b, 0);
+  return `<div class="grid kpis" data-section="kpis">
+    ${kpi("Tasks", `${s.tasks}`, `${s.by_state.done || 0} done · ${open} open`)}
+    ${kpi("Plans approved as written", pct(s.approved_without_adjust, s.approved), `${s.approved_without_adjust} of ${s.approved} without /factory-adjust`,
+      "How often the first plan the agent showed you was good enough to approve.")}
+    ${kpi("Gates green first try", pct(s.gate_first_try_green, s.gate_phases), `${s.gate_first_try_green} of ${s.gate_phases} phases`,
+      "Phases whose first gate run (tests, lint, secrets, sast, deps, rules) was all green.")}
+    ${kpi("Agent stopped to ask", `${blocks}`, s.median_wait_answer_h != null ? `you answered in ${dur(s.median_wait_answer_h)} (median)` : "no blocks answered yet",
+      "factory block: the agent hit a stop condition and asked you instead of guessing.")}
+    ${kpi("Rework after finish", `${s.done_with_follow_up}<small> / ${s.done}</small>`, `${s.follow_up_lines} lines fixed by hand later`,
+      "Done tasks whose files were changed afterwards by commits without a Factory-Task trailer.")}
+    ${kpi("Your ratings", s.ratings ? `${s.rating_plan ?? "–"}<small> / ${s.rating_impl ?? "–"}</small>` : "–", "plan / implementation, of 5",
+      "The optional 1–5 ratings after factory finish.")}
+    ${kpi("Claude cost (API rates)", usd(s.usage.total.usd), `${tok(s.usage.total.tokens)} tokens · median ${usd(s.usage.median_done_task_usd)} per done task`, PRICE_NOTE)}
+    ${kpi("Claude sessions", `${s.claude_sessions}`, `${s.resumes} resumes · ${s.compactions} compactions`,
+      "Claude Code sessions bound to these tasks. Resumes and compactions show long or interrupted work.")}
+  </div>`;
+}
+
+// ───── charts (inline SVG) ─────
+function activityChart(rows) {
+  const W = 640, H = 190, L = 30, B = 22, T = 8, R = 6;
+  if (!rows.length) return `<div class="sub">No events yet.</div>`;
+  // fill gaps so time reads evenly
+  const days = [], start = D(rows[0].day + "T00:00:00Z"), end = D(rows[rows.length - 1].day + "T00:00:00Z");
+  const by = Object.fromEntries(rows.map(r => [r.day, r]));
+  for (let t = +start; t <= +end; t += 864e5) { const k = new Date(t).toISOString().slice(0, 10); days.push(by[k] || { day: k }); }
+  const keys = ["agent", "hook", "human"], col = { agent: "var(--agent)", hook: "var(--hook)", human: "var(--you)" };
+  const name = { agent: "Agent", hook: "Hooks", human: "You" };
+  const max = Math.max(...days.map(d => keys.reduce((a, k) => a + (d[k] || 0), 0)), 1);
+  const nice = Math.ceil(max / 10) * 10 || 10;
+  const bw = (W - L - R) / days.length, y = v => T + (H - T - B) * (1 - v / nice);
+  let g = "";
+  for (const v of [0, nice / 2, nice]) g += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--grid)"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${v}</text>`;
+  days.forEach((d, i) => {
+    let acc = 0; const w = Math.max(2, Math.min(36, bw * 0.7)), x = L + i * bw + (bw - w) / 2;
+    const total = keys.reduce((a, k) => a + (d[k] || 0), 0);
+    const tipText = `<b>${esc(dayLabel(d.day + "T12:00:00Z"))}</b><br>` + keys.map(k => `${name[k]}: ${d[k] || 0}`).join("<br>");
+    keys.forEach((k, j) => {
+      const v = d[k] || 0; if (!v) return;
+      const y0 = y(acc), y1 = y(acc + v); acc += v;
+      const top = keys.slice(j + 1).every(kk => !(d[kk]));
+      const h = Math.max(1, y0 - y1 - (top ? 0 : 2));
+      g += top ? `<path d="M${x},${y0} V${y1 + Math.min(3, h)} q0,-3 3,-3 h${w - 6} q3,0 3,3 V${y0} Z" fill="${col[k]}"/>`
+               : `<rect x="${x}" y="${y1 + 2}" width="${w}" height="${h}" fill="${col[k]}"/>`;
+    });
+    g += `<rect x="${L + i * bw}" y="${T}" width="${bw}" height="${H - T - B}" fill="transparent" data-tip="${esc(tipText)}"/>`;
+    const step = Math.ceil(days.length / 8);
+    if (i % step === 0) g += `<text x="${x + w / 2}" y="${H - 6}" text-anchor="middle">${esc(D(d.day + "T12:00:00Z").toLocaleDateString([], { day: "numeric", month: "short" }))}</text>`;
+  });
+  return `<div class="legend">${keys.map(k => `<span><i style="background:${col[k]}"></i>${name[k]}</span>`).join("")}</div>
+    <svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Audit events per day">${g}</svg>`;
+}
+
+function hbars(items, opts = {}) {
+  // items: [{label, parts: [{v, color, name}], tip}]
+  if (!items.length) return `<div class="sub">${opts.empty || "Nothing yet."}</div>`;
+  const max = Math.max(...items.map(i => i.parts.reduce((a, p) => a + p.v, 0)), 1);
+  return `<div style="display:grid;gap:9px">${items.map(i => {
+    const tot = i.parts.reduce((a, p) => a + p.v, 0);
+    const segs = i.parts.filter(p => p.v).map((p, k, arr) =>
+      `<div style="width:${100 * p.v / max}%;background:${p.color};height:12px;${k === arr.length - 1 ? "border-radius:0 4px 4px 0;" : "margin-right:2px;"}"></div>`).join("");
+    return `<div data-tip="${esc(i.tip || `${i.label}: ${tot}`)}" style="display:grid;grid-template-columns:${opts.labelW || 120}px 1fr ${opts.valueW || 34}px;align-items:center;gap:8px;font-size:12.5px">
+      <span style="color:var(--ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(i.label)}</span>
+      <div style="display:flex">${segs}</div><span class="num" style="text-align:right;font-variant-numeric:tabular-nums">${i.total ?? tot}</span></div>`;
+  }).join("")}</div>`;
+}
+
+function charts(d) {
+  const s = d.summary;
+  const gateNames = ["tests", "lint", "secrets", "sast", "deps", "rules", "hidden_invariants"].filter(g => s.gate_total[g])
+    .concat(Object.keys(s.gate_total).filter(g => !["tests", "lint", "secrets", "sast", "deps", "rules", "hidden_invariants"].includes(g)));
+  const gates = gateNames.map(g => {
+    const v = s.gate_total[g];
+    return { label: g, tip: `<b>${esc(g)}</b><br>✔ pass ${v.pass || 0}<br>✘ fail ${v.fail || 0}<br>– skipped ${v.skipped || 0}`,
+      parts: [{ v: v.pass || 0, color: "var(--good)" }, { v: v.fail || 0, color: "var(--crit)" }, { v: v.skipped || 0, color: "var(--skip)" }] };
+  });
+  const stages = STAGES.concat(s.by_state.discarded ? ["discarded"] : []).filter(k => s.by_state[k] || ["awaiting_approval", "implementing", "done"].includes(k))
+    .map(k => ({ label: STATE_LABEL[k], parts: [{ v: s.by_state[k] || 0, color: k === "done" ? "var(--good)" : "var(--agent)" }] }));
+  const blocks = Object.entries(s.blocks).sort((a, b) => b[1] - a[1])
+    .map(([k, v]) => ({ label: BLOCK_LABEL[k] || k, parts: [{ v, color: "var(--you)" }] }));
+  return `
+    <div class="grid charts" data-section="activity">
+      <div class="card"><h2>Activity per day <span class="sub">— audit events, who acted</span></h2>${activityChart(d.activity)}</div>
+      <div class="card"><h2>Where tasks are now</h2>${hbars(stages, { labelW: 130 })}</div>
+    </div>
+    <div class="grid charts3" id="quality" data-section="quality">
+      <div class="card"><h2>Gate runs by check</h2>
+        <div class="legend"><span><i style="background:var(--good)"></i>✔ pass</span><span><i style="background:var(--crit)"></i>✘ fail</span><span><i style="background:var(--skip)"></i>– skipped</span></div>
+        ${hbars(gates, { labelW: 90, empty: "No gate runs yet." })}</div>
+      <div class="card"><h2>Why the agent stopped</h2>${hbars(blocks, { labelW: 120, empty: "The agent never had to stop and ask." })}</div>
+      <div class="card"><h2>Plan quality</h2>${planQuality(d.tasks, s)}</div>
+    </div>
+    ${costCharts(d)}`;
+}
+
+function costCharts(d) {  // id="cost" on the first card for deep links
+  const u = d.summary.usage;
+  if (!u.total.responses) return `<div class="card" style="margin-top:14px"><h2>Tokens & cost</h2><div class="sub">No Claude Code usage found for these tasks yet${u.sessions_missing ? ` (${u.sessions_missing} session transcript(s) not found)` : ""}.</div></div>`;
+  const group = t => {
+    const g = { planning: 0, implementation: 0, after: 0 };
+    for (const [k, v] of Object.entries(t.usage.by_stage)) g[k === "planning" ? "planning" : k === "after finish" ? "after" : "implementation"] += v.usd;
+    return g;
+  };
+  const rows = d.tasks.filter(t => t.usage && t.usage.total.responses).sort((a, b) => b.usage.total.usd - a.usage.total.usd).slice(0, 12).map(t => {
+    const g = group(t);
+    return { label: t.task_id, tip: `<b>${esc(t.task_id)}</b> ${esc(t.title || "")}<br>Planning ${usd(g.planning)}<br>Implementation ${usd(g.implementation)}<br>After finish ${usd(g.after)}<br>${tok(t.usage.total.tokens)} tokens`,
+      parts: [{ v: g.planning, color: "var(--plan)" }, { v: g.implementation, color: "var(--impl)" }, { v: g.after, color: "var(--after)" }], total: usd(t.usage.total.usd) };
+  });
+  const tt = u.total, read = tt.cache_read / Math.max(1, tt.input + tt.cache_read + tt.cache_write);
+  const agents = Object.entries(u.by_agent).sort((a, b) => b[1] - a[1]);
+  return `<div class="grid charts" style="margin-top:14px;scroll-margin-top:72px" id="cost" data-section="cost">
+    <div class="card"><h2>Cost by task <span class="sub">— API rates</span></h2>
+      <div class="legend"><span><i style="background:var(--plan)"></i>Planning</span><span><i style="background:var(--impl)"></i>Implementation</span><span><i style="background:var(--after)"></i>After finish</span></div>
+      ${hbars(rows, { labelW: 90, valueW: 64 })}</div>
+    <div class="card" data-tip="${esc(PRICE_NOTE)}"><h2>Where the tokens go</h2>
+      <div class="stat"><span>Planning / implementation</span><span>${usd(u.by_stage.planning || 0)} / ${usd(u.by_stage.implementation || 0)}</span></div>
+      ${agents.map(([k, v]) => `<div class="stat"><span>${esc(AGENT_LABEL[k] || k)}</span><span>${usd(v)} · ${pct(v, tt.usd)}</span></div>`).join("")}
+      <div class="stat"><span>Output tokens</span><span>${tok(tt.output)}</span></div>
+      <div class="stat"><span>Input served from cache</span><span>${Math.round(100 * read)}%</span></div>
+      <div class="stat"><span>Model responses</span><span>${tok(tt.responses)}</span></div>
+      <div class="stat" id="projUsage"><span>All Claude Code use in this project</span><span class="muted">scanning…</span></div>
+      <div class="sub" style="margin-top:8px">Prices as of ${esc(u.prices_as_of)}${tt.unpriced_responses ? ` · ${tt.unpriced_responses} responses from unpriced models not counted` : ""}${u.sessions_missing ? ` · ${u.sessions_missing} transcript(s) missing` : ""}</div>
+    </div></div>`;
+}
+
+async function loadProjectUsage() {
+  const el = $("#projUsage"); if (!el || !state.project) return;
+  const r = await api("/api/project-usage?path=" + encodeURIComponent(state.project));
+  const box = $("#projUsage"); if (!box) return;
+  if (r.status !== "done") { setTimeout(loadProjectUsage, 1500); return; }
+  const f = state.data.summary.usage.total.usd;
+  box.lastElementChild.className = "";
+  box.lastElementChild.textContent = `${usd(r.total.usd)} · ${pct(f, r.total.usd)} via factory`;
+  box.dataset.tip = `Every Claude Code session in this folder (${r.files} transcripts), factory task or not.`;
+}
+
+function planQuality(tasks, s) {
+  const v = s.by_verdict;
+  const rows = [
+    ["Briefs 🟢 / 🟡 / 🔴", `${v.green || 0} / ${v.yellow || 0} / ${v.red || 0}`],
+    ["Question rounds (all tasks)", s.question_rounds],
+    ["Plans sent back (/factory-adjust)", tasks.reduce((a, t) => a + t.adjust, 0)],
+    ["Median time to approve", dur(s.median_wait_approval_h)],
+    ["Your plan edits before approving", tasks.reduce((a, t) => a + (t.plan_lines_edited || 0), 0) + " lines"],
+    ["Commits by the factory", `${s.commits} (${s.commit_lines} lines)`],
+  ];
+  return rows.map(([a, b]) => `<div class="stat"><span>${a}</span><span>${esc(b)}</span></div>`).join("");
+}
+
+function stateBadge(t) {
+  const blocked = t.phases.some(p => p.state === "blocked");
+  const cls = t.state === "done" ? "done" : blocked ? "blocked" : t.next.by === "human" ? "human" : "";
+  const label = blocked ? "Blocked · asks you" : STATE_LABEL[t.state] || t.state;
+  return `<span class="state ${cls}">${esc(label)}</span>`;
+}
+function pips(t) {
+  if (!t.phases.length) return `<span class="muted">–</span>`;
+  return `<span class="pips">${t.phases.map(p => `<span class="pip ${p.state === "done" ? "done" : p.state === "blocked" ? "blocked" : p.state === "pending" ? "" : "active"}" data-tip="${esc(p.id + " · " + (p.title || "") + " · " + p.state)}"></span>`).join("")}</span> <span class="sub">${t.phases_done}/${t.phases.length}</span>`;
+}
+
+function taskTable(tasks) {
+  return `<div class="card" style="margin-top:14px" data-section="tasks"><h2>Tasks <span class="sub">— click one for its story</span></h2>
+  <div style="overflow-x:auto"><table>
+    <thead><tr><th>Task</th><th>Size</th><th>Brief</th><th>Status</th><th>Phases</th>
+      <th class="num" title="question rounds">Q</th><th class="num" title="/factory-adjust">Adj</th>
+      <th class="num">Commits</th><th class="num" title="red gate runs">Gate ✘</th><th class="num" title="agent stopped to ask">Asks</th>
+      <th class="num" title="lines changed by hand after finish">Rework</th><th class="num">Rating</th><th class="num" title="Claude tokens at API rates">Cost</th><th>Updated</th></tr></thead>
+    <tbody>${tasks.map(t => `<tr data-task="${esc(t.dir)}" class="${state.task === t.dir ? "sel" : ""}">
+      <td><div class="title">${esc(t.title || t.task_id)}</div><div class="sub mono">${esc(t.task_id)}${t.origin && t.origin !== "factory" ? " · " + esc(t.origin) : ""}</div></td>
+      <td>${esc(t.size || "–")}</td>
+      <td>${t.verdict ? VERDICT[t.verdict] : "<span class=muted>–</span>"}</td>
+      <td>${stateBadge(t)}</td>
+      <td>${pips(t)}</td>
+      <td class="num">${t.question_rounds || "<span class=muted>0</span>"}</td>
+      <td class="num">${t.adjust || "<span class=muted>0</span>"}</td>
+      <td class="num">${t.commits || "<span class=muted>0</span>"}</td>
+      <td class="num">${t.gate_reds ? `<span class="warnline">${t.gate_reds}</span>` : "<span class=muted>0</span>"}</td>
+      <td class="num">${Object.values(t.blocks).reduce((a, b) => a + b, 0) || "<span class=muted>0</span>"}</td>
+      <td class="num">${t.follow_up && t.follow_up.lines ? `<span class="warnline">${t.follow_up.lines}</span>` : t.state === "done" ? "<span class=muted>0</span>" : "<span class=muted>–</span>"}</td>
+      <td class="num">${t.feedback ? `${t.feedback.plan ?? "–"}/${t.feedback.impl ?? "–"}` : "<span class=muted>–</span>"}</td>
+      <td class="num" data-tip="${t.usage ? esc(tok(t.usage.total.tokens) + " tokens · " + t.usage.total.responses + " responses") : ""}">${t.usage && t.usage.total.responses ? usd(t.usage.total.usd) : "<span class=muted>–</span>"}</td>
+      <td class="sub" title="${esc(t.updated)}">${ago(t.updated)}</td>
+    </tr>`).join("")}</tbody></table></div></div>`;
+}
+
+// ───── task detail ─────
+const EV_ICON = { init: "✦", intake: "📥", question_round: "❓", clarified: "💬", plan_written: "📝", plan_reviewed: "🔍",
+  plan_review_skipped: "⤼", import: "📄", adopt: "📄", result: "🧾", approve: "✅", adjust: "↩️", milestone_ok: "🏁",
+  start_phase: "▶", resume: "⟳", step: "→", commit: "●", checkpoint: "📌", decide: "⚖️", block: "⏸", unblock: "▶",
+  gate_result: "🛡", finish: "🏁", feedback: "⭐", pr_opened: "🔀", archive: "🗄", move: "↪", rename: "✎", discard: "🗑",
+  material: "📎", shared_tree_override: "⚠", session_bound: "🔗", session_start: "⏻", session_end: "⏼", compact: "🗜",
+  user_prompt: "⌨", agent_edit: "✎" };
+const META = new Set(["session_start", "session_end", "compact", "user_prompt", "agent_edit", "session_bound", "result", "checkpoint"]);
+
+function evText(e) {
+  const x = e.data || {};
+  switch (e.type) {
+    case "init": return `Task created: <b>${esc(x.title)}</b>`;
+    case "intake": return `Intake: detail <b>${esc(x.detail)}</b>, size <b>${esc(x.size)}</b>, ${x.questions} question(s) to ask`;
+    case "question_round": return `Question round ${x.round}: ${x.asked} asked`;
+    case "clarified": return `Clarified after ${x.rounds} round(s), ${x.assumptions} assumption(s)`;
+    case "plan_written": return `Plan written · ${x.phases} phase(s)`;
+    case "plan_reviewed": return `Plan reviewed (${x.rounds} round(s)) → brief ${VERDICT[x.verdict] || ""} ${esc(x.verdict)}`;
+    case "plan_review_skipped": return `Plan review skipped: ${esc(x.reason)}`;
+    case "approve": return `<b>You approved the plan</b>${x.plan_lines_edited_after_review ? ` (after editing ${x.plan_lines_edited_after_review} lines)` : ""}`;
+    case "adjust": return `<b>You sent the plan back</b>: “${esc(x.note)}”`;
+    case "milestone_ok": return `<b>You let milestone ${esc(x.milestone)} start</b>`;
+    case "start_phase": return `${esc(x.phase)} started as ${esc(x.session)}${x.preexisting_dirty?.length ? ` · your uncommitted files kept out: ${x.preexisting_dirty.length}` : ""}`;
+    case "resume": return `Resumed ${esc(x.from_session)} → ${esc(x.to_session)} (${esc(x.phase_state)})`;
+    case "step": return `${esc(x.phase)}: ${esc(x.from)} → <b>${esc(x.to)}</b>${x.reviewers ? ` · reviewers ${esc(x.reviewers.join(", "))}` : ""}`;
+    case "commit": return `Commit <span class="mono">${esc((x.sha || "").slice(0, 7))}</span> ${esc(x.subject)} <span class="meta">${x.lines ?? "?"} lines${x.via === "git" ? " · plain git" : ""}</span>`;
+    case "checkpoint": return `Checkpoint: ${esc(x.text)}`;
+    case "decide": return `Decision ${esc(x.id || "")}: ${esc(x.text)}`;
+    case "block": return `<b class="warnline">Stopped to ask (${esc(BLOCK_LABEL[x.reason] || x.reason)})</b>: ${esc(x.question)}`;
+    case "unblock": return `<b>You answered</b>: “${esc(x.answer)}”`;
+    case "gate_result": return `Gates ${x.all_green ? "<b style='color:var(--good-ink)'>green</b>" : "<b class='warnline'>red</b>"} · ` +
+      Object.entries(x.results || {}).map(([k, v]) => `${v === "pass" ? "✔" : v === "fail" ? "✘" : "–"} ${esc(k)}`).join("  ");
+    case "finish": return `<b>Finished</b> at <span class="mono">${esc((x.finish_sha || "").slice(0, 7))}</span>`;
+    case "feedback": return `<b>You rated it</b> plan ${x.plan ?? "–"}/5 · implementation ${x.impl ?? "–"}/5${x.comment ? ` — “${esc(x.comment)}”` : ""}`;
+    case "pr_opened": return `PR opened: ${esc(x.url)}`;
+    case "result": return `Result stored: <span class="mono">${esc(x.file)}</span>`;
+    case "user_prompt": return x.slash ? `You typed <span class="mono">/${esc(x.slash)}</span>` : `You wrote a message (${x.prompt_chars} chars)`;
+    case "agent_edit": return `Agent edited <span class="mono">${esc(x.file || "")}</span>`;
+    case "session_start": return `Claude session started (${esc(x.reason || "")})`;
+    case "session_end": return `Claude session ended (${esc(x.reason || "")})`;
+    case "compact": return `Context compacted`;
+    case "session_bound": return `Claude session bound to this task`;
+    case "material": return `Material added: ${esc(x.id || "")} ${esc(x.source || "")}`;
+    case "rename": return `Renamed ${esc(x.from)} → ${esc(x.to)}`;
+    case "discard": return `Discarded: ${esc(x.reason || "")}`;
+    default: return esc(e.type);
+  }
+}
+const isHuman = e => (e.actor || {}).type === "human" || ["approve", "adjust", "unblock", "milestone_ok", "feedback", "user_prompt"].includes(e.type);
+
+function detail(dt) {
+  if (dt.error) return `<div class="card error">${esc(dt.error)}</div>`;
+  const t = dt.summary, b = t.brief;
+  const evs = dt.events.filter(e => state.showMeta || !META.has(e.type));
+  let lastDay = "", tl = "";
+  for (const e of evs) {
+    const day = e.ts.slice(0, 10);
+    if (day !== lastDay) { tl += `<div class="day">${esc(dayLabel(e.ts))}</div>`; lastDay = day; }
+    tl += `<div class="ev ${isHuman(e) ? "human" : ""}"><span class="t">${hm(e.ts)}</span><span>${EV_ICON[e.type] || "·"}</span><span>${evText(e)}${e.phase && !["step", "start_phase"].includes(e.type) ? ` <span class="meta">${esc(e.phase)}</span>` : ""}</span></div>`;
+  }
+  const blockCount = Object.values(t.blocks).reduce((a, x) => a + x, 0);
+  const waitsA = t.waits.filter(w => w.kind === "approval").map(w => w.h), waitsB = t.waits.filter(w => w.kind === "answer").map(w => w.h);
+  const stats = [
+    ["Detail of request", t.detail || "–"], ["Question rounds", `${t.question_rounds} (${t.questions} questions)`],
+    ["Assumptions", t.assumptions], ["Plan sent back", t.adjust],
+    ["Time to approve", waitsA.length ? waitsA.map(dur).join(", ") : "–"],
+    ["Commits", `${t.commits}${t.commits_plain_git ? ` (${t.commits_plain_git} plain git)` : ""} · ${t.commit_lines} lines`],
+    ["Gate runs", `${t.gate_runs} (${t.gate_reds} red)`],
+    ["Stopped to ask", blockCount ? Object.entries(t.blocks).map(([k, v]) => `${BLOCK_LABEL[k] || k} ${v}`).join(", ") : 0],
+    ["Your answer time", waitsB.length ? waitsB.map(dur).join(", ") : "–"],
+    ["Decisions recorded", t.decisions],
+    ["Review findings (code)", t.reviews.critical != null ? `${t.reviews.critical} critical · ${t.reviews.should} should · ${t.reviews.rejected} rejected` : "–"],
+    ["Claude sessions", `${t.claude_sessions.length} · ${t.resumes} resumes · ${t.compactions} compactions`],
+    ["Your messages after approval", t.prompts_after_approval],
+    ["Rework after finish", t.follow_up && t.state === "done" ? `${t.follow_up.commits} commits · ${t.follow_up.lines} lines` : "–"],
+    ["Elapsed", dur(t.duration_h)],
+    ["Audit chain", t.chain.ok ? `✔ ${t.chain.events} events verified` : `⚠ broken at event ${t.chain.broken_at}`],
+  ];
+  return `<div class="card">
+    <div class="detail-head">
+      <div><h1 style="font-size:19px">${esc(t.title || t.task_id)}</h1>
+        <div class="sub mono">${esc(t.task_id)} · size ${esc(t.size || "–")} · ${esc(t.origin || "")} · created ${esc(t.created ? dayLabel(t.created) : "–")}</div></div>
+      <div class="row">${stateBadge(t)}<span class="chip">Next (${esc(t.next.by)}): <span class="mono">${esc(t.next.text)}</span></span>
+        <button id="closeDetail">Close</button></div>
+    </div>
+    ${b ? `<div class="brief"><div class="headline">${esc(b.headline || "")}</div>
+      ${b.what_you_get ? `<div>${esc(b.what_you_get)}</div>` : ""}
+      ${b.verdict_reason ? `<div class="sub" style="margin-top:4px">${esc(b.verdict_reason)}</div>` : ""}
+      ${b.must_look_at.length ? `<div class="sub" style="margin-top:6px">Look at: ${b.must_look_at.map(m => `<b>${esc(m.ref)}</b> ${esc(m.why || "")}`).join(" · ")}</div>` : ""}
+      ${b.security.filter(x => x.severity && x.severity !== "info").length ? `<div class="warnline" style="margin-top:6px">Security: ${b.security.filter(x => x.severity !== "info").map(x => `${esc(x.area)} — ${esc(x.note)} (${esc(x.severity)})`).join(" · ")}</div>` : ""}
+    </div>` : ""}
+    ${t.next.why ? `<div class="brief" style="background:var(--you-soft)"><b>The agent asks:</b> ${esc(t.next.why)}</div>` : ""}
+    ${t.phases.length ? `<div class="phases">${t.phases.map(p => `<div class="phase ${p.state === "done" ? "done" : p.state === "blocked" ? "blocked" : p.state === "pending" ? "" : "active"}">
+      <b>${esc(p.id)}${p.milestone ? ` <span class="muted">${esc(p.milestone)}</span>` : ""}</b>${esc(p.title || "")}<div class="sub">${esc(p.state)}${p.gate_reds ? ` · ${p.gate_reds} red gate` : ""}${p.sessions > 1 ? ` · ${p.sessions} sessions` : ""}</div></div>`).join("")}</div>` : ""}
+    <div class="stats">${stats.map(([a, v]) => `<div class="stat"><span>${a}</span><span>${esc(v)}</span></div>`).join("")}</div>
+    ${usageDetail(t)}
+    <div class="two">
+      <div><div class="row" style="justify-content:space-between;margin-bottom:8px"><h2 style="margin:0">Timeline</h2>
+        <label class="toggle"><input type="checkbox" id="meta" ${state.showMeta ? "checked" : ""}> show session metadata</label></div>
+        <div class="timeline">${tl || `<div class="ev">No events.</div>`}</div></div>
+      <div><h2>Files</h2><div class="files">${dt.files.map(f => `<a data-file="${esc(f.path)}">${esc(f.path)}</a>`).join("")}</div>
+        ${state.file ? `<div class="row" style="justify-content:space-between;margin-top:10px"><b class="mono">${esc(state.file.path)}</b><button id="closeFile">×</button></div><pre class="file">${esc(state.file.text)}</pre>` : ""}</div>
+    </div>
+  </div>`;
+}
+
+function usageDetail(t) {
+  const u = t.usage;
+  if (!u || !u.total.responses) return `<div class="sub" style="margin-top:10px">Tokens & cost: no Claude Code usage found for this task${u && u.sessions_missing ? ` (${u.sessions_missing} transcript(s) missing)` : ""}.</div>`;
+  const tt = u.total;
+  const stages = Object.entries(u.by_stage);
+  const max = Math.max(...stages.map(([, v]) => v.usd), 0.0001);
+  const perLine = t.commit_lines ? tt.usd / t.commit_lines : null;
+  const table = (obj, label) => Object.entries(obj).sort((a, b) => b[1].usd - a[1].usd).map(([k, v]) =>
+    `<div class="stat"><span>${esc(label ? label(k) : k)}</span><span>${usd(v.usd)} · ${tok(v.tokens)}</span></div>`).join("");
+  return `<div style="margin-top:16px"><h2 data-tip="${esc(PRICE_NOTE)}">Tokens & cost <span class="sub">— ${usd(tt.usd)} at API rates · ${tok(tt.tokens)} tokens · ${tt.responses} responses${perLine ? ` · ${usd(perLine)} per committed line` : ""}</span></h2>
+    <div class="two" style="margin-top:6px">
+      <div>${stages.map(([k, v]) => `<div data-tip="${esc(`<b>${k}</b><br>${usd(v.usd)}<br>in ${tok(v.input)} · out ${tok(v.output)}<br>cache read ${tok(v.cache_read)} · write ${tok(v.cache_write)}`)}" style="display:grid;grid-template-columns:90px 1fr 64px;gap:8px;align-items:center;font-size:12.5px;margin-bottom:6px">
+        <span style="color:var(--ink-2)">${esc(k)}</span><div style="height:12px;border-radius:0 4px 4px 0;width:${100 * v.usd / max}%;background:${k === "planning" ? "var(--plan)" : k === "after finish" ? "var(--after)" : "var(--impl)"}"></div>
+        <span style="text-align:right;font-variant-numeric:tabular-nums">${usd(v.usd)}</span></div>`).join("")}</div>
+      <div>${table(u.by_agent, k => AGENT_LABEL[k] || k)}${table(u.by_model)}
+        <div class="stat"><span>Tokens: output / cache read / cache write</span><span>${tok(tt.output)} / ${tok(tt.cache_read)} / ${tok(tt.cache_write)}</span></div></div>
+    </div></div>`;
+}
+
+function sessionsNote(d) {
+  const n = d.summary.sessions_outside_tasks;
+  return n ? `<p class="sub" style="margin-top:18px">${n} Claude Code session(s) in this project ran without a factory task (from ~/.factory/sessions.jsonl).</p>` : "";
+}
+
+// ───── events ─────
+async function openTask(dir) {
+  state.task = dir; state.file = null;
+  state.detail = await api(`/api/task?path=${encodeURIComponent(state.project)}&id=${encodeURIComponent(dir)}`);
+  render();
+  if (!new URLSearchParams(location.search).get("only")) $("#detail").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+function bind() {
+  document.querySelectorAll("[data-task]").forEach(el => el.onclick = () => openTask(el.dataset.task));
+  document.querySelectorAll("[data-file]").forEach(el => el.onclick = async () => {
+    const text = await api(`/api/file?path=${encodeURIComponent(state.project)}&id=${encodeURIComponent(state.task)}&rel=${encodeURIComponent(el.dataset.file)}`);
+    state.file = { path: el.dataset.file, text: text ?? "not available" }; render();
+  });
+  const m = $("#meta"); if (m) m.onchange = () => { state.showMeta = m.checked; render(); };
+  const c = $("#closeDetail"); if (c) c.onclick = () => { state.task = null; state.detail = null; render(); };
+  const f = $("#closeFile"); if (f) f.onclick = () => { state.file = null; render(); };
+}
+$("#projects").onchange = e => e.target.value && open(e.target.value);
+$("#load").onclick = () => { const p = $("#path").value.trim(); if (p) open(p); };
+$("#path").onkeydown = e => { if (e.key === "Enter") $("#load").click(); };
+$("#liveBtn").onclick = () => {
+  state.live = !state.live; $("#live").classList.toggle("on", state.live);
+  $("#liveBtn").textContent = state.live ? "Pause" : "Resume";
+  if (state.live) refresh();
+};
+setInterval(() => { if (state.live && !document.hidden) refresh(); }, 5000);
+loadProjects();
+</script>
+</body>
+</html>

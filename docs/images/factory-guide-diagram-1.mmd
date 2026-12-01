@@ -1,0 +1,10 @@
+flowchart LR
+    REQ["Your request<br/>+ issues, PRDs, screenshots"] --> PLAN["/factory-plan"]
+    PLAN --> BRIEF{{"Plan brief<br/>🟢 / 🟡 / 🔴"}}
+    BRIEF -- "/factory-approve (you)" --> RUN["/factory-run<br/>(as many sessions as needed)"]
+    BRIEF -- "/factory-adjust (you)" --> PLAN
+    RUN -- "blocked: question for you" --> UNB["you answer<br/>/factory-answer"] --> RUN
+    RUN --> DONE["done: commits + summary"]
+    DONE -.optional.-> PR["/factory-pr"]
+    STATUS["/factory-status"] -.anytime.- RUN
+    RETRO["/factory-retro<br/>(now and then)"] -.reads.- DONE
